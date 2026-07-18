@@ -29,3 +29,11 @@ type SpeedResult struct {
 	Bytes        int64   `json:"bytes"`
 	Error        string  `json:"error,omitempty"`
 }
+
+// ExportResult reports the outcome of writing the config to a chosen file.
+// Cancelled = the user dismissed the save dialog (Exported false, no Error).
+type ExportResult struct {
+	Exported bool   `json:"exported"`
+	Path     string `json:"path,omitempty"`
+	Error    string `json:"error,omitempty"`
+}

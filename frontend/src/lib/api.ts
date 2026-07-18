@@ -4,7 +4,7 @@ import * as App from "../../wailsjs/go/app/App";
 import { EventsOn } from "../../wailsjs/runtime/runtime";
 import type {
   Config, InstanceStatus, TestResult, UpstreamConfig, LogEntry,
-  PlatformInfo, IPResult, SpeedResult,
+  PlatformInfo, IPResult, SpeedResult, ExportResult, ImportResult,
 } from "./types";
 
 export function getConfig(): Promise<Config> {
@@ -45,6 +45,12 @@ export function getPublicIP(id: string): Promise<IPResult> {
 }
 export function runSpeedTest(id: string): Promise<SpeedResult> {
   return App.RunSpeedTest(id) as Promise<SpeedResult>;
+}
+export function exportConfig(): Promise<ExportResult> {
+  return App.ExportConfig() as Promise<ExportResult>;
+}
+export function importConfig(): Promise<ImportResult> {
+  return App.ImportConfig() as Promise<ImportResult>;
 }
 export function onEvent<T>(name: string, cb: (data: T) => void): void {
   EventsOn(name, cb as (...args: any[]) => void);

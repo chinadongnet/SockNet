@@ -202,6 +202,12 @@
       </div>
     </div>
 
+    <!-- 服务器备注 -->
+    <div class="sec compact">
+      <div class="cline"><span class="tag">备注（服务器信息，可选）</span></div>
+      <textarea class="note" rows="2" bind:value={instance.note} placeholder="系统 / 已装服务 / 备用 IP 等，仅记录，不影响连接" spellcheck="false"></textarea>
+    </div>
+
     <!-- 本地代理端口 + 虚拟网卡（紧凑行） -->
     <div class="sec compact">
       <div class="cline">
@@ -336,6 +342,8 @@
   .note code { padding: 1px 5px; border-radius: 4px; background: var(--input); }
   .warn-note { background: var(--amber-soft); border: 1px solid rgba(251,191,36,0.3); color: var(--amber); }
   .err-note { background: var(--red-soft); border: 1px solid rgba(248,113,113,0.3); color: var(--red); }
+
+  .note { width: 100%; resize: vertical; font-size: 12px; }
 
   .members { display: flex; flex-direction: column; gap: 4px; }
   .member { display: flex; align-items: center; gap: 9px; padding: 7px 10px; border: 1px solid var(--border); border-radius: 8px; background: var(--input); cursor: pointer; font-size: 12.5px; }

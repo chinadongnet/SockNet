@@ -42,6 +42,11 @@ lines individually; once a line is up it shows its **public exit IP** and can be
   simultaneously. Route takeover can be automatic or manual.
 - **Public exit IP display + speed test** (download Mbps / latency), per line.
 - Live state / traffic / connection count / uptime / logs.
+- **Config export / import** — export all lines to a JSON backup in one click, or
+  import from a file (imported lines load into the editor for review/completion
+  before you save). Each line has an optional **note** for OS, installed
+  services, alternate IPs, etc. Disabled lines save as **drafts** (no credentials
+  required yet), so you can keep a server address book and fill it in over time.
 - **Portable config** — `config.json` lives next to the exe and travels with it.
 
 ## UI
@@ -129,9 +134,15 @@ go test ./...        # core engine tests (no external dependencies)
 ## Configuration file
 
 `config.json` lives **next to the exe** (portable). Its shape is
-`{ version, instances[], logLevel }`, where each instance holds
-`upstream / listen / tun`. **It may contain SSH private keys/passwords; it is
-excluded by `.gitignore` — never commit or share it.**
+`{ version, instances[], logLevel, encryptCredentials }`, where each instance
+holds `note / upstream / listen / tun`. **It may contain SSH private
+keys/passwords; it is excluded by `.gitignore` — never commit or share it.**
+
+**Export / import**: the "导出" (Export) button in the top bar writes the current
+config to a JSON file (with plaintext credentials — a full backup, keep it
+safe); "导入" (Import) reads a JSON file into the editor for review before you
+save. See [`examples/config.example.json`](examples/config.example.json) for the
+format (SSH / SOCKS5 / line-group examples).
 
 ## Test script
 

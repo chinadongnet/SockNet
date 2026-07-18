@@ -2,7 +2,7 @@
   import { onMount } from "svelte";
   import InstanceDetail from "./lib/InstanceDetail.svelte";
   import LogView from "./lib/LogView.svelte";
-  import { getConfig, saveConfig, startAll, stopAll, startInstance, stopInstance, getPlatform } from "./lib/api";
+  import { getConfig, saveConfig, startAll, stopAll, startInstance, stopInstance, getPlatform, exportConfig, importConfig } from "./lib/api";
   import { wireEvents, hydrate, statuses, anyRunning } from "./lib/stores";
   import type { Config, Instance, PlatformInfo } from "./lib/types";
 
@@ -61,6 +61,27 @@
     save();
   }
 
+  async function onExport() {
+    saveErr = ""; saveMsg = "";
+    try {
+      const r = await exportConfig();
+      if (r.error) saveErr = r.error;
+      else if (r.exported) { saveMsg = "已导出"; setTimeout(() => (saveMsg = ""), 2200); }
+    } catch (e) { saveErr = String(e); }
+  }
+  async function onImport() {
+    saveErr = ""; saveMsg = "";
+    try {
+      const r = await importConfig();
+      if (r.error) { saveErr = r.error; return; }
+      if (!r.imported) return; // cancelled
+      config = r.config;
+      if (!config.instances.find((i) => i.id === selectedId)) selectedId = config.instances[0]?.id ?? "";
+      saveMsg = `已导入 ${config.instances.length} 条线路，请核对后点「保存」`;
+      setTimeout(() => (saveMsg = ""), 4000);
+    } catch (e) { saveErr = String(e); }
+  }
+
   async function startOne(id: string) { busy = true; try { if (await save()) await startInstance(id); } catch (e) { saveErr = String(e); } finally { busy = false; } }
   async function stopOne(id: string) { busy = true; try { await stopInstance(id); } catch (e) { saveErr = String(e); } finally { busy = false; } }
   async function startEverything() { busy = true; try { if (await save()) await startAll(); } catch (e) { saveErr = String(e); } finally { busy = false; } }
@@ -76,6 +97,8 @@
     <div class="grow"></div>
     {#if saveMsg}<span class="ok">✓ {saveMsg}</span>{/if}
     <button class="btn" class:active={showLog} on:click={() => (showLog = !showLog)}>日志</button>
+    <button class="btn" on:click={onImport} disabled={busy} title="从 JSON 文件导入配置（导入后需点保存生效）">导入</button>
+    <button class="btn" on:click={onExport} disabled={busy} title="把当前配置导出为 JSON 文件（含明文凭据，请妥善保管）">导出</button>
     <button class="btn" on:click={save} disabled={saving}>{saving ? "保存中…" : "保存"}</button>
     {#if $anyRunning}
       <button class="btn btn-danger" on:click={stopEverything} disabled={busy}>全部停止</button>

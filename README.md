@@ -21,6 +21,7 @@
 - **虚拟网卡 / 全局模式（Windows）**：为线路创建一块 TUN 虚拟网卡（Wintun + gVisor 用户态协议栈），把本机流量路由进去经上游转发，无需给每个程序单独设代理。每条线路有**独立的协议栈与 dialer**，多网卡可同时指向不同上游。路由接管可自动或手动。
 - **公网出口 IP 显示 + 测速**（下行 Mbps / 延迟），每线路独立。
 - 实时状态 / 流量 / 连接数 / 运行时长 / 日志。
+- **配置导出 / 导入**：一键把全部线路导出为 JSON 备份文件，或从文件导入（导入后进入编辑态，核对/补全后再保存生效）。每条线路可加**备注**记录系统、已装服务、备用 IP 等信息。禁用的线路可作为「草稿」保存（无需先填凭据），方便当作服务器通讯录逐步补全。
 - **便携配置**：`config.json` 存放在 exe 同级目录，随程序移动。
 
 ## 界面
@@ -83,7 +84,9 @@ go test ./...        # 核心引擎测试（无需外部依赖）
 
 ## 配置文件
 
-`config.json` 位于 **exe 同级目录**（便携）。结构为 `{ version, instances[], logLevel }`，每个 instance 含 `upstream / listen / tun`。**该文件可能含 SSH 私钥/密码，已在 `.gitignore` 中排除，切勿提交或分享。**
+`config.json` 位于 **exe 同级目录**（便携）。结构为 `{ version, instances[], logLevel, encryptCredentials }`，每个 instance 含 `note / upstream / listen / tun`。**该文件可能含 SSH 私钥/密码，已在 `.gitignore` 中排除，切勿提交或分享。**
+
+**导出 / 导入**：顶栏「导出」把当前配置写成 JSON 文件（含明文凭据，是完整备份，请妥善保管）；「导入」从 JSON 文件读入并载入编辑态，核对后点「保存」生效。格式示例见 [`examples/config.example.json`](examples/config.example.json)（含 SSH / SOCKS5 / 线路组三种线路）。
 
 ## 测试脚本
 

@@ -55,6 +55,27 @@ func TestValidate_InstanceErrors(t *testing.T) {
 	}
 }
 
+func TestValidate_DisabledDraftAllowed(t *testing.T) {
+	// A disabled instance missing credentials (an imported server not yet
+	// configured) must not block saving; enabling it surfaces the error.
+	c := validCfg()
+	draft := DefaultInstance(1)
+	draft.ID = "draft"
+	draft.Enabled = false
+	draft.Listen.Port = 0                                                                            // would be invalid if enabled
+	draft.Upstream = UpstreamConfig{ID: "draft", Type: "ssh", Host: "h", Port: 22, Username: "root"} // no password/key
+	c.Instances = append(c.Instances, draft)
+	if err := c.Validate(); err != nil {
+		t.Fatalf("disabled draft should be allowed, got %v", err)
+	}
+
+	// Enabling the same incomplete instance must fail validation.
+	c.Instances[1].Enabled = true
+	if err := c.Validate(); err == nil {
+		t.Fatal("expected error once the incomplete instance is enabled")
+	}
+}
+
 func TestValidate_NoInstances(t *testing.T) {
 	c := Config{Version: CurrentVersion}
 	if err := c.Validate(); err == nil {

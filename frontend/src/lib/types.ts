@@ -40,6 +40,7 @@ export interface Instance {
   id: string;
   name: string;
   enabled: boolean;
+  note?: string;
   upstream: UpstreamConfig;
   listen: ListenConfig;
   tun: TunConfig;
@@ -97,6 +98,19 @@ export interface SpeedResult {
   downloadMbps: number;
   latencyMs: number;
   bytes: number;
+  error?: string;
+}
+
+export interface ExportResult {
+  exported: boolean;
+  path?: string;
+  error?: string;
+}
+
+export interface ImportResult {
+  imported: boolean;
+  path?: string;
+  config: Config;
   error?: string;
 }
 

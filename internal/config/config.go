@@ -40,6 +40,7 @@ type Instance struct {
 	ID       string         `json:"id"`
 	Name     string         `json:"name"`
 	Enabled  bool           `json:"enabled"`
+	Note     string         `json:"note,omitempty"` // free-form server info (OS, services, alt IP); not used by the engine.
 	Upstream UpstreamConfig `json:"upstream"`
 	Listen   ListenConfig   `json:"listen"`
 	Tun      TunConfig      `json:"tun"`
@@ -202,6 +203,13 @@ func (c Config) Validate() error {
 		}
 		ids[inst.ID] = true
 
+		// Disabled instances are inert drafts: the engine re-validates before
+		// it ever starts one, so a half-configured disabled line (e.g. a server
+		// imported without credentials yet) must not block saving the config.
+		// Only enabled lines get full validation and uniqueness checks.
+		if !inst.Enabled {
+			continue
+		}
 		if err := inst.Validate(); err != nil {
 			return fmt.Errorf("instance %s: %w", label, err)
 		}
@@ -209,9 +217,6 @@ func (c Config) Validate() error {
 			if err := c.validateGroupRefs(inst); err != nil {
 				return fmt.Errorf("instance %s: %w", label, err)
 			}
-		}
-		if !inst.Enabled {
-			continue
 		}
 		// Cross-instance uniqueness only matters for enabled instances.
 		if other, dup := ports[inst.Listen.Port]; dup {
