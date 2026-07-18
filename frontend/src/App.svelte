@@ -87,7 +87,18 @@
 
   async function startOne(id: string) { busy = true; try { if (await save()) await startInstance(id); } catch (e) { saveErr = String(e); } finally { busy = false; } }
   async function stopOne(id: string) { busy = true; try { await stopInstance(id); } catch (e) { saveErr = String(e); } finally { busy = false; } }
-  async function startEverything() { busy = true; try { if (await save()) await startAll(); } catch (e) { saveErr = String(e); } finally { busy = false; } }
+  async function startEverything() {
+    busy = true; saveErr = "";
+    try {
+      if (!(await save())) return; // save() already set saveErr on failure
+      if (!config.instances.some((i) => i.enabled)) {
+        saveErr = "没有已启用的线路：请打开线路「高级设置 → 包含在全部启动」，或直接点某条线路的「启动」。";
+        return;
+      }
+      await startAll();
+    } catch (e) { saveErr = String(e); }
+    finally { busy = false; }
+  }
   async function stopEverything() { busy = true; try { await stopAll(); } catch (e) { saveErr = String(e); } finally { busy = false; } }
 </script>
 
@@ -185,10 +196,12 @@
     width: 232px; flex: none; border-right: 1px solid var(--border);
     display: flex; flex-direction: column; padding: 14px 12px; gap: 4px;
     background: var(--card);
-    overflow-y: auto;
+    overflow: hidden; /* the list scrolls internally; chrome stays put */
   }
-  .side-label { font-size: 10.5px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.06em; color: var(--faint); padding: 2px 8px 8px; }
-  .list { display: flex; flex-direction: column; gap: 3px; flex: 1; }
+  .side-label { font-size: 10.5px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.06em; color: var(--faint); padding: 2px 8px 8px; flex: none; }
+  /* Only the list scrolls; reserve the scrollbar gutter so items don't shift
+     horizontally when the scrollbar appears/disappears. */
+  .list { display: flex; flex-direction: column; gap: 3px; flex: 1; min-height: 0; overflow-y: auto; scrollbar-gutter: stable; }
   .item {
     display: flex; align-items: center; gap: 10px; width: 100%;
     background: transparent; border: 1px solid transparent; border-radius: 10px;
@@ -214,7 +227,7 @@
   .acct-entry { margin-top: 4px; }
   .acct-entry.active { border-color: var(--accent); color: var(--accent); border-style: solid; background: var(--accent-soft); }
 
-  .main { flex: 1; overflow-y: auto; padding: 20px 22px; min-width: 0; }
+  .main { flex: 1; overflow-y: auto; scrollbar-gutter: stable; padding: 20px 22px; min-width: 0; }
   .empty { height: 100%; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 6px; color: var(--muted); }
   .empty-icon { font-size: 44px; margin-bottom: 6px; }
   .empty p { font-size: 13px; margin: 0 0 14px; }
