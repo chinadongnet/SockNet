@@ -29,10 +29,31 @@ type Config struct {
 	Instances []Instance `json:"instances"`
 	LogLevel  string     `json:"logLevel"`
 
+	// Credentials is a reusable library of auth accounts (username + password
+	// and/or private key). A line can reference one by ID instead of typing
+	// credentials inline, so the same SSH key/password is configured once and
+	// shared across many lines.
+	Credentials []Credential `json:"credentials,omitempty"`
+	// DefaultCredentialID, if set, is the account newly added lines use by
+	// default. Must reference an existing credential.
+	DefaultCredentialID string `json:"defaultCredentialId,omitempty"`
+
 	// EncryptCredentials moves passwords / private keys / passphrases out of
 	// this file into the OS credential vault (Windows Credential Manager) on
 	// save, leaving only placeholders on disk. Ignored on unsupported platforms.
 	EncryptCredentials bool `json:"encryptCredentials,omitempty"`
+}
+
+// Credential is a named, reusable auth account. It carries a username plus
+// auth material (a password and/or a private key with optional passphrase);
+// host-key fingerprints stay per-line since they are per-server, not per-account.
+type Credential struct {
+	ID         string `json:"id"`
+	Name       string `json:"name"`
+	Username   string `json:"username,omitempty"`
+	Password   string `json:"password,omitempty"`
+	PrivateKey string `json:"privateKey,omitempty"` // PEM contents or a file path.
+	Passphrase string `json:"passphrase,omitempty"`
 }
 
 // Instance is one upstream + its local HTTP proxy + its optional virtual NIC.
@@ -128,6 +149,11 @@ type UpstreamConfig struct {
 	Username string `json:"username,omitempty"`
 	Password string `json:"password,omitempty"`
 
+	// CredentialID, when set, references a reusable auth account (Config.Credentials)
+	// that supplies the username + auth material at resolve time; the inline
+	// Username/Password/PrivateKey/Passphrase are then left empty in the UI.
+	CredentialID string `json:"credentialId,omitempty"`
+
 	// SSH-specific (Type == "ssh").
 	PrivateKey string `json:"privateKey,omitempty"` // PEM private key / certificate contents (or a file path).
 	Passphrase string `json:"passphrase,omitempty"` // optional passphrase protecting the private key.
@@ -186,6 +212,9 @@ func (c Config) Validate() error {
 	if len(c.Instances) == 0 {
 		return errors.New("at least one instance must be configured")
 	}
+	if err := c.validateCredentials(); err != nil {
+		return err
+	}
 	ports := map[int]string{}
 	tunNames := map[string]string{}
 	tunAddrs := map[string]string{}
@@ -210,13 +239,16 @@ func (c Config) Validate() error {
 		if !inst.Enabled {
 			continue
 		}
-		if err := inst.Validate(); err != nil {
+		// Validate the effective instance: resolve its credential + group
+		// members first, so an account-backed line is checked as it will run.
+		effective := inst
+		up, err := c.ResolveUpstream(inst.Upstream)
+		if err != nil {
 			return fmt.Errorf("instance %s: %w", label, err)
 		}
-		if inst.Upstream.Type == UpstreamGroup {
-			if err := c.validateGroupRefs(inst); err != nil {
-				return fmt.Errorf("instance %s: %w", label, err)
-			}
+		effective.Upstream = up
+		if err := effective.Validate(); err != nil {
+			return fmt.Errorf("instance %s: %w", label, err)
 		}
 		// Cross-instance uniqueness only matters for enabled instances.
 		if other, dup := ports[inst.Listen.Port]; dup {
@@ -234,6 +266,27 @@ func (c Config) Validate() error {
 			}
 			tunAddrs[t.Address] = label
 		}
+	}
+	return nil
+}
+
+// validateCredentials checks the auth-account library: unique non-empty IDs and
+// a default that references an existing account. Individual account contents are
+// checked when an enabled line uses one (via resolve-then-validate), so an
+// incomplete draft account does not block saving.
+func (c Config) validateCredentials() error {
+	seen := map[string]bool{}
+	for i, cr := range c.Credentials {
+		if cr.ID == "" {
+			return fmt.Errorf("credential #%d: missing id", i+1)
+		}
+		if seen[cr.ID] {
+			return fmt.Errorf("duplicate credential id %q", cr.ID)
+		}
+		seen[cr.ID] = true
+	}
+	if c.DefaultCredentialID != "" && !seen[c.DefaultCredentialID] {
+		return fmt.Errorf("default credential %q does not exist", c.DefaultCredentialID)
 	}
 	return nil
 }
@@ -269,31 +322,40 @@ func (inst Instance) Validate() error {
 	return nil
 }
 
-// validateGroupRefs checks that a group instance's member references point at
-// existing, non-group instances (cross-instance — needs the whole config).
-func (c Config) validateGroupRefs(inst Instance) error {
-	byID := map[string]Instance{}
-	for _, other := range c.Instances {
-		byID[other.ID] = other
-	}
-	for _, mid := range inst.Upstream.MemberIDs {
-		if mid == inst.ID {
-			return errors.New("group cannot include itself as a member")
-		}
-		member, ok := byID[mid]
-		if !ok {
-			return fmt.Errorf("group member %q does not exist", mid)
-		}
-		if member.Upstream.Type == UpstreamGroup {
-			return fmt.Errorf("group member %q is itself a group (nesting is not supported)", mid)
+// credByID returns the credential with the given ID.
+func (c Config) credByID(id string) (Credential, bool) {
+	for _, cr := range c.Credentials {
+		if cr.ID == id {
+			return cr, true
 		}
 	}
-	return nil
+	return Credential{}, false
 }
 
-// ResolveInstance returns a copy of inst with group member references resolved
-// into concrete member upstream configs, ready to hand to the engine. Non-group
-// instances are returned unchanged.
+// applyCredential fills an upstream's username + auth material from its
+// referenced credential (Config.Credentials). The credential's username is used
+// only when non-empty, so a key-only account can be shared by lines that log in
+// as different users. Upstreams without a CredentialID are returned unchanged.
+func (c Config) applyCredential(u UpstreamConfig) (UpstreamConfig, error) {
+	if u.CredentialID == "" {
+		return u, nil
+	}
+	cr, ok := c.credByID(u.CredentialID)
+	if !ok {
+		return u, fmt.Errorf("认证账户 %q 不存在", u.CredentialID)
+	}
+	if cr.Username != "" {
+		u.Username = cr.Username
+	}
+	u.Password = cr.Password
+	u.PrivateKey = cr.PrivateKey
+	u.Passphrase = cr.Passphrase
+	return u, nil
+}
+
+// ResolveInstance returns a copy of inst with its credential reference and any
+// group member references resolved into concrete upstream configs, ready to hand
+// to the engine.
 func (c Config) ResolveInstance(inst Instance) (Instance, error) {
 	up, err := c.ResolveUpstream(inst.Upstream)
 	if err != nil {
@@ -303,10 +365,15 @@ func (c Config) ResolveInstance(inst Instance) (Instance, error) {
 	return inst, nil
 }
 
-// ResolveUpstream fills a group upstream's Members from its MemberIDs using the
-// referenced instances' upstream configs (member display names come from the
-// referenced instances). Non-group upstreams are returned unchanged.
+// ResolveUpstream produces the effective upstream: it applies a referenced auth
+// account, and for a group fills Members from its MemberIDs (each member also
+// getting its own account applied). Plain upstreams without a credential are
+// returned unchanged.
 func (c Config) ResolveUpstream(u UpstreamConfig) (UpstreamConfig, error) {
+	u, err := c.applyCredential(u)
+	if err != nil {
+		return u, err
+	}
 	if u.Type != UpstreamGroup {
 		return u, nil
 	}
@@ -323,7 +390,10 @@ func (c Config) ResolveUpstream(u UpstreamConfig) (UpstreamConfig, error) {
 		if inst.Upstream.Type == UpstreamGroup {
 			return u, fmt.Errorf("group member %q is itself a group (nesting is not supported)", mid)
 		}
-		m := inst.Upstream
+		m, err := c.applyCredential(inst.Upstream)
+		if err != nil {
+			return u, fmt.Errorf("group member %q: %w", mid, err)
+		}
 		if inst.Name != "" {
 			m.ID = inst.Name
 		}

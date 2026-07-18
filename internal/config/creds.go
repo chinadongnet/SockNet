@@ -40,9 +40,9 @@ type secretField struct {
 	val  *string
 }
 
-// secretFields enumerates the sensitive fields of an instance. The vault name
-// is "<instanceID>/<field>", stable across renames.
-func secretFields(inst *Instance) []secretField {
+// instanceSecretFields enumerates the sensitive fields of an instance. The vault
+// name is "<instanceID>/<field>", stable across renames.
+func instanceSecretFields(inst *Instance) []secretField {
 	fields := []secretField{
 		{inst.ID + "/upstream.password", &inst.Upstream.Password},
 		{inst.ID + "/upstream.privateKey", &inst.Upstream.PrivateKey},
@@ -54,30 +54,51 @@ func secretFields(inst *Instance) []secretField {
 	return fields
 }
 
+// credentialSecretFields enumerates the sensitive fields of a reusable auth
+// account. The "cred/" prefix keeps its names distinct from instance names.
+func credentialSecretFields(cr *Credential) []secretField {
+	return []secretField{
+		{"cred/" + cr.ID + "/password", &cr.Password},
+		{"cred/" + cr.ID + "/privateKey", &cr.PrivateKey},
+		{"cred/" + cr.ID + "/passphrase", &cr.Passphrase},
+	}
+}
+
+// allSecretFields gathers every sealable field across instances and the auth
+// account library, so seal/unseal walk them uniformly.
+func allSecretFields(cfg *Config) []secretField {
+	var fields []secretField
+	for i := range cfg.Instances {
+		fields = append(fields, instanceSecretFields(&cfg.Instances[i])...)
+	}
+	for i := range cfg.Credentials {
+		fields = append(fields, credentialSecretFields(&cfg.Credentials[i])...)
+	}
+	return fields
+}
+
 // sealSecrets moves every sensitive value of cfg into the vault, replacing it
 // with SecretPlaceholder, and prunes vault entries that no longer correspond to
-// any instance/field (deleted lines, cleared passwords).
+// any current field (deleted lines/accounts, cleared passwords).
 func sealSecrets(cfg *Config, vault Vault) error {
 	expected := map[string]bool{}
-	for i := range cfg.Instances {
-		for _, f := range secretFields(&cfg.Instances[i]) {
-			switch *f.val {
-			case "":
-				// nothing to store; any stale vault entry is pruned below
-			case SecretPlaceholder:
-				// Already sealed (config round-tripped without being resolved);
-				// keep the existing vault entry.
-				if _, err := vault.Get(f.name); err != nil {
-					return fmt.Errorf("credential %q is missing from the credential vault; please re-enter it", f.name)
-				}
-				expected[f.name] = true
-			default:
-				if err := vault.Set(f.name, []byte(*f.val)); err != nil {
-					return fmt.Errorf("store credential %q: %w", f.name, err)
-				}
-				*f.val = SecretPlaceholder
-				expected[f.name] = true
+	for _, f := range allSecretFields(cfg) {
+		switch *f.val {
+		case "":
+			// nothing to store; any stale vault entry is pruned below
+		case SecretPlaceholder:
+			// Already sealed (config round-tripped without being resolved);
+			// keep the existing vault entry.
+			if _, err := vault.Get(f.name); err != nil {
+				return fmt.Errorf("credential %q is missing from the credential vault; please re-enter it", f.name)
 			}
+			expected[f.name] = true
+		default:
+			if err := vault.Set(f.name, []byte(*f.val)); err != nil {
+				return fmt.Errorf("store credential %q: %w", f.name, err)
+			}
+			*f.val = SecretPlaceholder
+			expected[f.name] = true
 		}
 	}
 	pruneVault(vault, expected)
@@ -88,20 +109,18 @@ func sealSecrets(cfg *Config, vault Vault) error {
 // missing credential is an error — silently loading an empty password could be
 // re-saved and destroy the stored value.
 func unsealSecrets(cfg *Config, vault Vault) error {
-	for i := range cfg.Instances {
-		for _, f := range secretFields(&cfg.Instances[i]) {
-			if *f.val != SecretPlaceholder {
-				continue
-			}
-			if !vault.Supported() {
-				return fmt.Errorf("config references encrypted credential %q but this platform has no credential vault", f.name)
-			}
-			data, err := vault.Get(f.name)
-			if err != nil {
-				return fmt.Errorf("read credential %q from the credential vault: %w", f.name, err)
-			}
-			*f.val = string(data)
+	for _, f := range allSecretFields(cfg) {
+		if *f.val != SecretPlaceholder {
+			continue
 		}
+		if !vault.Supported() {
+			return fmt.Errorf("config references encrypted credential %q but this platform has no credential vault", f.name)
+		}
+		data, err := vault.Get(f.name)
+		if err != nil {
+			return fmt.Errorf("read credential %q from the credential vault: %w", f.name, err)
+		}
+		*f.val = string(data)
 	}
 	return nil
 }
@@ -132,6 +151,10 @@ func (c Config) clone() Config {
 			cp := *a
 			out.Instances[i].Listen.Auth = &cp
 		}
+	}
+	if len(c.Credentials) > 0 {
+		out.Credentials = make([]Credential, len(c.Credentials))
+		copy(out.Credentials, c.Credentials)
 	}
 	return out
 }

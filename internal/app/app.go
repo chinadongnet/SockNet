@@ -114,10 +114,13 @@ func (a *App) GetInstances() []engine.InstanceStatus {
 }
 
 // TestUpstream probes an upstream config without affecting running instances.
-// Group configs are resolved against the saved config (members reference lines
-// by ID), so a group must be saved before it can be tested.
+// Configs that reference an auth account, or group members that reference lines
+// by ID, are resolved against the saved config — so those must be saved before
+// they can be tested (the secret lives in the account / referenced line, not in
+// the config the UI passes here).
 func (a *App) TestUpstream(u config.UpstreamConfig) TestResult {
-	if u.Type == config.UpstreamGroup && len(u.Members) == 0 {
+	needsResolve := u.CredentialID != "" || (u.Type == config.UpstreamGroup && len(u.Members) == 0)
+	if needsResolve {
 		cfg, err := a.store.Load()
 		if err != nil {
 			return TestResult{OK: false, Error: err.Error()}

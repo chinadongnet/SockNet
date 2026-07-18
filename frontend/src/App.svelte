@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount } from "svelte";
   import InstanceDetail from "./lib/InstanceDetail.svelte";
+  import Settings from "./lib/Settings.svelte";
   import LogView from "./lib/LogView.svelte";
   import { getConfig, saveConfig, startAll, stopAll, startInstance, stopInstance, getPlatform, exportConfig, importConfig } from "./lib/api";
   import { wireEvents, hydrate, statuses, anyRunning } from "./lib/stores";
@@ -11,6 +12,7 @@
   let selectedId = "";
   let saving = false, saveMsg = "", saveErr = "", busy = false;
   let showLog = false;
+  let showSettings = false;
 
   onMount(async () => {
     wireEvents();
@@ -46,12 +48,13 @@
     const id = `instance-${Date.now()}`;
     const inst: Instance = {
       id, name: `线路 ${n}`, enabled: true,
-      upstream: { id, type: "ssh", host: "", port: 22, username: "", password: "", privateKey: "", passphrase: "", hostKey: "" },
+      upstream: { id, type: "ssh", host: "", port: 22, username: "", password: "", privateKey: "", passphrase: "", hostKey: "", credentialId: config.defaultCredentialId ?? "" },
       listen: { host: "127.0.0.1", port, auth: null },
       tun: { enabled: false, name: `SockNet${n}`, address: `10.6.${6 + n}.1`, netmask: "255.255.255.0", dns: "1.1.1.1", mtu: 1500, manualRoute: false },
     };
     config.instances = [...config.instances, inst];
     selectedId = id;
+    showSettings = false;
   }
 
   function removeInstance(id: string) {
@@ -96,6 +99,7 @@
     </div>
     <div class="grow"></div>
     {#if saveMsg}<span class="ok">✓ {saveMsg}</span>{/if}
+    <button class="btn" class:active={showSettings} on:click={() => (showSettings = !showSettings)}>设置</button>
     <button class="btn" class:active={showLog} on:click={() => (showLog = !showLog)}>日志</button>
     <button class="btn" on:click={onImport} disabled={busy} title="从 JSON 文件导入配置（导入后需点保存生效）">导入</button>
     <button class="btn" on:click={onExport} disabled={busy} title="把当前配置导出为 JSON 文件（含明文凭据，请妥善保管）">导出</button>
@@ -114,36 +118,35 @@
       <div class="side-label">线路</div>
       <div class="list">
         {#each config.instances as inst (inst.id)}
-          <button class="item" class:sel={inst.id === selectedId} on:click={() => (selectedId = inst.id)}>
+          <button class="item" class:sel={inst.id === selectedId && !showSettings} on:click={() => { selectedId = inst.id; showSettings = false; }}>
             <span class="led" data-tone={tone(inst.id)}></span>
             <span class="itxt">
               <span class="iname">{inst.name || "未命名"}</span>
-              <span class="imeta mono">:{inst.listen.port}{inst.upstream.type === "group" ? " · 组" : ""}{inst.tun.enabled ? " · NIC" : ""}</span>
+              <span class="imeta mono">:{inst.listen.port}{inst.upstream.type === "group" ? " · 组" : ""}{inst.upstream.credentialId ? " · 账户" : ""}{inst.tun.enabled ? " · NIC" : ""}</span>
             </span>
             {#if !inst.enabled}<span class="off" title="不参与全部启动">⊘</span>{/if}
           </button>
         {/each}
       </div>
       <button class="add" on:click={addInstance}>+ 添加线路</button>
-      {#if platform.vaultSupported}
-        <label class="vault" title="开启后，密码 / 私钥保存到 Windows 凭据管理器，config.json 中仅保留占位符">
-          <input type="checkbox" bind:checked={config.encryptCredentials} on:change={save} />
-          <span>凭据加密存储</span>
-        </label>
-      {/if}
+      <button class="add acct-entry" class:active={showSettings} on:click={() => (showSettings = true)} title="统一管理可复用的登录凭据">⚙ 认证账户{(config.credentials?.length ?? 0) ? `（${config.credentials?.length}）` : ""}</button>
     </aside>
 
     <section class="main">
-      {#if selected}
+      {#if showSettings}
+        <Settings bind:config {platform} />
+      {:else if selected}
         {#key selected.id}
           <InstanceDetail
             bind:instance={config.instances[selectedIndex]}
             status={statusMap[selected.id]}
             siblings={config.instances}
+            credentials={config.credentials ?? []}
             {platform}
             on:start={(e) => startOne(e.detail)}
             on:stop={(e) => stopOne(e.detail)}
-            on:remove={(e) => removeInstance(e.detail)} />
+            on:remove={(e) => removeInstance(e.detail)}
+            on:manageAccounts={() => (showSettings = true)} />
         {/key}
       {:else}
         <div class="empty">
@@ -208,9 +211,8 @@
     margin-top: 6px; flex: none; transition: border-color 0.15s, color 0.15s;
   }
   .add:hover { border-color: var(--accent); color: var(--accent); }
-  .vault { display: flex; align-items: center; gap: 8px; padding: 10px 8px 2px; font-size: 12px; color: var(--muted); cursor: pointer; flex: none; }
-  .vault input { width: auto; margin: 0; }
-  .vault:hover { color: var(--text); }
+  .acct-entry { margin-top: 4px; }
+  .acct-entry.active { border-color: var(--accent); color: var(--accent); border-style: solid; background: var(--accent-soft); }
 
   .main { flex: 1; overflow-y: auto; padding: 20px 22px; min-width: 0; }
   .empty { height: 100%; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 6px; color: var(--muted); }

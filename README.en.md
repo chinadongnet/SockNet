@@ -33,6 +33,12 @@ lines individually; once a line is up it shows its **public exit IP** and can be
   order with automatic switchover and cooldown), **race** (dial members
   concurrently per connection, fastest wins), and **round-robin** (load
   balancing). A group has its own proxy port / virtual NIC like any line.
+- **Auth accounts (reusable credentials)** — manage reusable login credentials
+  (username + password / certificate) under "设置 · 认证账户" (Settings ·
+  Accounts), with an optional **default account**. Pick one from a dropdown when
+  configuring a line, so the same SSH key/password is set once and shared across
+  many lines — edit it in one place, all lines follow. A key-only account can
+  omit the username so each line supplies its own login name.
 - **Local HTTP proxy** — HTTPS **CONNECT** tunneling + plain **HTTP**
   forwarding; optional local proxy authentication.
 - **Virtual NIC / global mode (Windows)** — create a TUN adapter (Wintun + a
@@ -138,11 +144,14 @@ go test ./...        # core engine tests (no external dependencies)
 holds `note / upstream / listen / tun`. **It may contain SSH private
 keys/passwords; it is excluded by `.gitignore` — never commit or share it.**
 
+The root also holds `credentials` (the auth-account library) and
+`defaultCredentialId`; a line's `upstream.credentialId` references one account.
+
 **Export / import**: the "导出" (Export) button in the top bar writes the current
 config to a JSON file (with plaintext credentials — a full backup, keep it
 safe); "导入" (Import) reads a JSON file into the editor for review before you
 save. See [`examples/config.example.json`](examples/config.example.json) for the
-format (SSH / SOCKS5 / line-group examples).
+format (SSH / SOCKS5 / line-group plus a referenced auth account).
 
 ## Test script
 

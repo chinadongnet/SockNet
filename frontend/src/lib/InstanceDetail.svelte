@@ -1,13 +1,14 @@
 <script lang="ts">
   import { createEventDispatcher, onMount, onDestroy } from "svelte";
   import { testUpstream, getPublicIP, runSpeedTest, getTunRoutePlan } from "./api";
-  import type { Instance, InstanceStatus, PlatformInfo, TestResult, IPResult, SpeedResult } from "./types";
+  import type { Instance, InstanceStatus, PlatformInfo, TestResult, IPResult, SpeedResult, Credential } from "./types";
   import { bytes, uptime } from "./format";
 
   export let instance: Instance;
   export let status: InstanceStatus | undefined = undefined;
   export let platform: PlatformInfo;
   export let siblings: Instance[] = []; // all lines, for group member selection
+  export let credentials: Credential[] = []; // reusable auth accounts
 
   const dispatch = createEventDispatcher();
 
@@ -59,6 +60,15 @@
     if (m === "password") { instance.upstream.privateKey = ""; instance.upstream.passphrase = ""; }
     instance = instance;
   }
+  function setCredential(id: string) {
+    instance.upstream.credentialId = id;
+    // Using an account: drop inline secrets so nothing stale is stored; the
+    // account supplies password/key/passphrase (and username, if it has one).
+    if (id) { instance.upstream.password = ""; instance.upstream.privateKey = ""; instance.upstream.passphrase = ""; }
+    instance = instance;
+  }
+  $: usingCred = !!instance.upstream.credentialId;
+  $: selectedCred = credentials.find((c) => c.id === instance.upstream.credentialId) ?? null;
   function toggleLocalAuth(on: boolean) { instance.listen.auth = on ? { username: "", password: "" } : null; instance = instance; }
 
   let ip = "", ipErr = "", loadingIP = false, ipFetched = false;
@@ -87,6 +97,8 @@
   ];
   $: canTest = isGroup
     ? (instance.upstream.memberIds?.length ?? 0) > 0
+    : usingCred
+    ? !!instance.upstream.host
     : !!instance.upstream.host && (instance.upstream.type === "socks5" ||
       (!!instance.upstream.username && (sshAuthMode === "key" ? !!instance.upstream.privateKey : !!instance.upstream.password)));
   $: isSSH = instance.upstream.type === "ssh";
@@ -176,8 +188,28 @@
           <input bind:value={instance.upstream.host} disabled={running} placeholder={isSSH ? "server.example.com" : "127.0.0.1"} /></label>
         <label class="field g-port"><span class="lbl">端口</span><input type="number" bind:value={instance.upstream.port} disabled={running} /></label>
       </div>
-      {/if}
-      {#if isSSH}
+
+      <!-- 认证账户下拉：选中则用统一账户，隐藏内联凭据 -->
+      <div class="field">
+        <div class="lblrow"><span class="lbl">认证账户</span>
+          <button class="linkbtn" on:click={() => dispatch("manageAccounts")} type="button">管理账户</button></div>
+        <select class="credsel" value={instance.upstream.credentialId ?? ""} on:change={(e) => setCredential(e.currentTarget.value)} disabled={running}>
+          <option value="">自定义（本线路单独填写）</option>
+          {#each credentials as c (c.id)}<option value={c.id}>{c.name || c.id}{c.username ? `（${c.username}）` : ""}</option>{/each}
+        </select>
+      </div>
+
+      {#if usingCred}
+        {#if selectedCred}
+          <div class="note cred-note">使用账户 <b>{selectedCred.name || selectedCred.id}</b>：{selectedCred.username ? `以 ${selectedCred.username} 登录，` : ""}{selectedCred.privateKey ? "证书" : selectedCred.password ? "密码" : "凭据未填写"}。凭据在「设置 · 认证账户」中修改。</div>
+        {:else}
+          <div class="note warn-note">引用的账户已不存在，请重新选择或改为「自定义」。</div>
+        {/if}
+        {#if isSSH && selectedCred && !selectedCred.username}
+          <label class="field"><span class="lbl">登录用户名（此账户未设用户名，按线路填写）</span>
+            <input bind:value={instance.upstream.username} disabled={running} placeholder="root" autocomplete="off" /></label>
+        {/if}
+      {:else if isSSH}
         <div class="grid gcols">
           <label class="field g-host"><span class="lbl">账户</span><input bind:value={instance.upstream.username} disabled={running} placeholder="root" autocomplete="off" /></label>
           <div class="field g-port"><span class="lbl">登录</span>
@@ -193,6 +225,7 @@
           <label class="field"><span class="lbl">私钥 / 证书（PEM 内容或本地文件路径）</span>
             <textarea rows="4" bind:value={instance.upstream.privateKey} disabled={running} spellcheck="false" placeholder={"-----BEGIN OPENSSH PRIVATE KEY-----\n...\n或  C:\\Users\\me\\.ssh\\id_ed25519"}></textarea></label>
         {/if}
+      {/if}
       {/if}
       <div class="prow">
         <button class="btn btn-sm" on:click={onTest} disabled={testing || !canTest}>{testing ? "测试中…" : "测试上游"}</button>
@@ -239,11 +272,11 @@
       {#if advanced}
         <div class="adv">
           {#if isSSH}
-            {#if sshAuthMode === "key"}
+            {#if sshAuthMode === "key" && !usingCred}
               <label class="field"><span class="lbl">私钥密码（若加密）</span><input type="password" bind:value={instance.upstream.passphrase} disabled={running} autocomplete="off" /></label>
             {/if}
             <label class="field"><span class="lbl">主机指纹 SHA256（防中间人，留空不校验）</span><input bind:value={instance.upstream.hostKey} disabled={running} placeholder="SHA256:…" autocomplete="off" /></label>
-          {:else if !isGroup}
+          {:else if !isGroup && !usingCred}
             <div class="grid">
               <label class="field"><span class="lbl">SOCKS5 用户名（可选）</span><input bind:value={instance.upstream.username} disabled={running} autocomplete="off" /></label>
               <label class="field"><span class="lbl">SOCKS5 密码（可选）</span><input type="password" bind:value={instance.upstream.password} disabled={running} autocomplete="off" /></label>
@@ -344,6 +377,11 @@
   .err-note { background: var(--red-soft); border: 1px solid rgba(248,113,113,0.3); color: var(--red); }
 
   .note { width: 100%; resize: vertical; font-size: 12px; }
+  .lblrow { display: flex; align-items: center; justify-content: space-between; }
+  .linkbtn { background: none; border: none; color: var(--accent); font-size: 11.5px; cursor: pointer; padding: 0; }
+  .linkbtn:hover { text-decoration: underline; }
+  .credsel { width: 100%; padding: 8px 10px; font-size: 13px; }
+  .cred-note { background: var(--accent-soft); border: 1px solid var(--accent); color: var(--text); }
 
   .members { display: flex; flex-direction: column; gap: 4px; }
   .member { display: flex; align-items: center; gap: 9px; padding: 7px 10px; border: 1px solid var(--border); border-radius: 8px; background: var(--input); cursor: pointer; font-size: 12.5px; }
