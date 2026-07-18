@@ -2,7 +2,8 @@ English | [中文](README.md)
 
 # SockNet
 
-[![CI](https://github.com/chinadongnet/SockNet/actions/workflows/ci.yml/badge.svg)](https://github.com/chinadongnet/SockNet/actions/workflows/ci.yml)
+[![CI](https://github.com/chinadongnet/SockNet/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/chinadongnet/SockNet/actions/workflows/ci.yml?query=branch%3Amain)
+[![Release](https://img.shields.io/github/v/release/chinadongnet/SockNet?sort=semver)](https://github.com/chinadongnet/SockNet/releases/latest)
 
 A GUI **multi-line network protocol converter**. Each *line* = one upstream
 (SSH tunnel / SOCKS5) + its own local **HTTP proxy** port + an optional,
