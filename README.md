@@ -1,4 +1,8 @@
+[English](README.en.md) | 中文
+
 # SockNet
+
+[![CI](https://github.com/chinadongnet/SockNet/actions/workflows/ci.yml/badge.svg)](https://github.com/chinadongnet/SockNet/actions/workflows/ci.yml)
 
 一个带图形界面的**多线路网络协议转换应用**。每条线路 = 一个上游（SSH 隧道 / SOCKS5）+ 一个独立的本机 **HTTP 代理**端口 + 一块可选的独立**虚拟网卡**（全局代理）。可整体「全部启动」，也可单条启停；每条线路连上后显示其**公网出口 IP** 并可**测速**。
 

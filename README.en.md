@@ -1,0 +1,160 @@
+English | [中文](README.md)
+
+# SockNet
+
+[![CI](https://github.com/chinadongnet/SockNet/actions/workflows/ci.yml/badge.svg)](https://github.com/chinadongnet/SockNet/actions/workflows/ci.yml)
+
+A GUI **multi-line network protocol converter**. Each *line* = one upstream
+(SSH tunnel / SOCKS5) + its own local **HTTP proxy** port + an optional,
+dedicated **virtual NIC** (global proxy). Start everything at once or toggle
+lines individually; once a line is up it shows its **public exit IP** and can be
+**speed-tested**.
+
+> Go networking core + Wails v2 (Svelte + TypeScript) desktop frontend.
+> Windows-first, cross-platform architecture.
+
+---
+
+## Features
+
+- **Multiple lines in parallel** — configure several SSH / SOCKS5 upstreams,
+  each mapped to a different local HTTP proxy port. Ports and virtual-NIC
+  names/addresses are validated for uniqueness on save.
+- **Two upstream kinds**:
+  - **SSH tunnel** — give a server IP, account, and a **password or private key
+    (certificate)**; SockNet dials targets through the SSH connection (like
+    `ssh -D`), so the server needs no SOCKS5 daemon. Optional `SHA256` host-key
+    verification. Private key accepts PEM content or a file path, with an
+    optional passphrase.
+  - **SOCKS5** — connect to an existing SOCKS5 proxy, optional user/pass
+    (RFC 1929).
+- **Local HTTP proxy** — HTTPS **CONNECT** tunneling + plain **HTTP**
+  forwarding; optional local proxy authentication.
+- **Virtual NIC / global mode (Windows)** — create a TUN adapter (Wintun + a
+  gVisor userspace netstack) and route the machine's traffic through the
+  upstream, so you don't configure a proxy per app. Each line gets its **own**
+  netstack and dialer, so multiple NICs can point at different upstreams
+  simultaneously. Route takeover can be automatic or manual.
+- **Public exit IP display + speed test** (download Mbps / latency), per line.
+- Live state / traffic / connection count / uptime / logs.
+- **Portable config** — `config.json` lives next to the exe and travels with it.
+
+## UI
+
+Master–detail layout: a compact line list on the left (status at a glance), the
+selected line's config and live status on the right, and the log as a
+collapsible drawer. Common fields are shown directly; the rest live under an
+"Advanced" toggle.
+
+## Architecture
+
+The core engine is pure Go with no UI dependency and is independently testable.
+Only `main.go` and `internal/app` are Wails-aware.
+
+```
+internal/
+  core/            Contracts: Dialer / Upstream / PacketDialer / Connector / Events / State
+    httpproxy/     Local HTTP proxy (CONNECT tunnel + forward + auth)
+    upstream/      SSH / SOCKS5 / Direct upstream implementations
+    stats/         Atomic counters + active-connection registry (graceful stop)
+    tunstack/      Virtual NIC: Wintun device + gVisor netstack + route config (Windows)
+  engine/          Single-line lifecycle (Engine) + multi-line management (Supervisor)
+  config/          Config schema / validation / portable persistence / v1->v2 migration
+  logging/         Bounded ring buffer + per-line prefixing
+app/               Wails binding layer + event adapter (the only Wails dependency)
+frontend/          Svelte + TypeScript UI
+cmd/mocksocks5/    Test-only local SOCKS5 server
+```
+
+The key abstraction `core.Upstream` is just a named, health-checkable `Dialer`;
+all outbound dials from the HTTP proxy and the virtual NIC go through it, so SSH
+and SOCKS5 upstreams share a single path. The SSH tunnel dials via a
+`direct-tcpip` channel, fully transparent to the proxy layer; session-based
+upstreams implement `Connector` so authentication is validated at start.
+
+## Build & run
+
+Prerequisites: **Go 1.25+**, **Node 20+**, the [Wails CLI](https://wails.io/),
+and the WebView2 runtime (bundled with Windows 11).
+
+```powershell
+go install github.com/wailsapp/wails/v2/cmd/wails@v2.6.0
+
+wails dev            # hot-reload development
+wails build          # produces build/bin/SockNet.exe
+go test ./...        # core engine tests (no external dependencies)
+```
+
+> Pinned deps: `tun2socks/v2 v2.6.0` + a compatible gVisor, built with Go 1.25.
+> Set `GOTOOLCHAIN=local` to avoid an automatic toolchain download.
+
+## Usage
+
+1. Open `SockNet.exe` → "+ Add line" on the left.
+2. Pick the upstream type (SSH / SOCKS5) and fill in the server address; for SSH
+   set the account plus a password or "Certificate (private key)". Click "Test
+   upstream" to verify.
+3. Set the local proxy port (default 18080; auto-incremented per line). The
+   virtual NIC is off by default — enable it only for global mode.
+4. Click the line's "Start" or "Start all" at the top, then point your
+   browser/app's HTTP proxy at `http://127.0.0.1:<port>`.
+5. Once connected, view the **public exit IP** and run a **speed test**.
+
+### Virtual NIC / global mode (Windows)
+
+**Requirements (both needed):**
+1. Run `SockNet.exe` **as Administrator** (to create the adapter and change
+   routes).
+2. Put **`wintun.dll`** (amd64) next to the exe — see
+   [`third_party/wintun/README.md`](third_party/wintun/README.md).
+
+- **Automatic route takeover** (default): assigns the adapter IP/DNS, adds a
+  bypass route excluding the upstream server (to avoid a loop), and points the
+  default route at the NIC via `0.0.0.0/1` + `128.0.0.0/1`; restored on stop.
+- **Manual mode**: only creates the adapter and netstack, runs **no netsh /
+  PowerShell / route**, and shows the commands for you to run under "Route
+  steps".
+- **DNS** is resolved through the upstream via DNS-over-TCP. **All TCP** is
+  proxied; **UDP is not yet supported** (except DNS), so QUIC/HTTP3 falls back
+  to TCP.
+
+## Configuration file
+
+`config.json` lives **next to the exe** (portable). Its shape is
+`{ version, instances[], logLevel }`, where each instance holds
+`upstream / listen / tun`. **It may contain SSH private keys/passwords; it is
+excluded by `.gitignore` — never commit or share it.**
+
+## Test script
+
+`test-proxies.ps1` (placed next to the exe) reads `config.json` and tests each
+local HTTP proxy for exit IP and latency:
+
+```powershell
+.\test-proxies.ps1          # exit IP + latency
+.\test-proxies.ps1 -Speed   # also measure download Mbps
+```
+
+## Security notes
+
+- Config (including passwords/keys) is stored as plain JSON next to the exe, as
+  with clash/v2ray-style tools; keep it safe and out of version control (ignored
+  by default). Windows Credential Manager storage is a future hardening step.
+- The local proxy binds to `127.0.0.1` only by default.
+- SSH host keys are not verified by default (a warning is logged); provide a
+  `SHA256:` fingerprint to prevent MITM.
+
+## Roadmap
+
+- [x] SSH / SOCKS5 → local HTTP proxy (CONNECT + forward + auth)
+- [x] SSH password / private-key (certificate) auth, host-key verification
+- [x] Multiple lines: a dedicated HTTP proxy port per line
+- [x] Virtual NIC / global mode (Windows, TCP + DNS); per-line NIC
+- [x] Per-line public exit IP + speed test
+- [ ] Multi-line fallback / racing / load balancing
+- [ ] Full UDP support in global mode
+- [ ] Encrypted credential storage (Windows Credential Manager)
+
+## License
+
+[MIT](LICENSE)
