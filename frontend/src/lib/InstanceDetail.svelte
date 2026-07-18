@@ -7,6 +7,7 @@
   export let instance: Instance;
   export let status: InstanceStatus | undefined = undefined;
   export let platform: PlatformInfo;
+  export let siblings: Instance[] = []; // all lines, for group member selection
 
   const dispatch = createEventDispatcher();
 
@@ -23,6 +24,8 @@
   let timer: ReturnType<typeof setInterval>;
   onMount(() => { timer = setInterval(() => (now = Date.now()), 1000); });
   onDestroy(() => clearInterval(timer));
+  let uptimeText = "";
+  $: { now; uptimeText = uptime(status?.stats.since ?? ""); }
 
   let testing = false, testMsg = "", testErr = "";
   async function onTest() {
@@ -30,12 +33,27 @@
     try { const r: TestResult = await testUpstream(instance.upstream); if (r.ok) testMsg = `连接成功 · ${r.latencyMs} ms`; else testErr = r.error || "测试失败"; }
     catch (e) { testErr = String(e); } finally { testing = false; }
   }
-  function setType(t: "socks5" | "ssh") {
+  function setType(t: "socks5" | "ssh" | "group") {
     instance.upstream.type = t;
     if (t === "ssh" && (instance.upstream.port === 1080 || !instance.upstream.port)) instance.upstream.port = 22;
     if (t === "socks5" && (instance.upstream.port === 22 || !instance.upstream.port)) instance.upstream.port = 1080;
+    if (t === "group") {
+      if (!instance.upstream.strategy) instance.upstream.strategy = "failover";
+      if (!instance.upstream.memberIds) instance.upstream.memberIds = [];
+      if (!instance.upstream.port) instance.upstream.port = 1; // unused for groups; keep schema happy
+    }
     instance = instance;
   }
+  function setStrategy(s: string) {
+    instance.upstream.strategy = s;
+    instance = instance;
+  }
+  function toggleMember(id: string, on: boolean) {
+    const cur = instance.upstream.memberIds ?? [];
+    instance.upstream.memberIds = on ? [...cur.filter((m) => m !== id), id] : cur.filter((m) => m !== id);
+    instance = instance;
+  }
+  $: memberCandidates = siblings.filter((s) => s.id !== instance.id && s.upstream.type !== "group");
   function setAuthMode(m: "password" | "key") {
     sshAuthMode = m;
     if (m === "password") { instance.upstream.privateKey = ""; instance.upstream.passphrase = ""; }
@@ -67,9 +85,12 @@
     `route add 0.0.0.0 mask 128.0.0.0 ${instance.tun.address} metric 5 if <网卡索引>`,
     `route add 128.0.0.0 mask 128.0.0.0 ${instance.tun.address} metric 5 if <网卡索引>`,
   ];
-  $: canTest = !!instance.upstream.host && (instance.upstream.type === "socks5" ||
-    (!!instance.upstream.username && (sshAuthMode === "key" ? !!instance.upstream.privateKey : !!instance.upstream.password)));
+  $: canTest = isGroup
+    ? (instance.upstream.memberIds?.length ?? 0) > 0
+    : !!instance.upstream.host && (instance.upstream.type === "socks5" ||
+      (!!instance.upstream.username && (sshAuthMode === "key" ? !!instance.upstream.privateKey : !!instance.upstream.password)));
   $: isSSH = instance.upstream.type === "ssh";
+  $: isGroup = instance.upstream.type === "group";
 </script>
 
 <div class="detail">
@@ -100,7 +121,7 @@
       <div class="stat"><span class="k">监听</span><span class="v mono">{status?.listenAddr}</span></div>
       <div class="stat"><span class="k">连接</span><span class="v">{status?.stats.activeConns}<span class="dim"> / {status?.stats.totalConns}</span></span></div>
       <div class="stat"><span class="k">上行 / 下行</span><span class="v">↑{bytes(status?.stats.bytesUp ?? 0)} ↓{bytes(status?.stats.bytesDown ?? 0)}</span></div>
-      <div class="stat"><span class="k">时长</span><span class="v mono">{(now, uptime(status?.stats.since ?? ""))}</span></div>
+      <div class="stat"><span class="k">时长</span><span class="v mono">{uptimeText}</span></div>
       <div class="stat"><span class="k">测速</span>
         <span class="v">
           {#if testingSpeed}<span class="dim">测速中…</span>
@@ -118,15 +139,44 @@
       <div class="sechead">
         <span class="tag">上游</span>
         <div class="seg sm">
-          <button class:active={!isSSH} on:click={() => setType("socks5")} disabled={running}>SOCKS5</button>
+          <button class:active={!isSSH && !isGroup} on:click={() => setType("socks5")} disabled={running}>SOCKS5</button>
           <button class:active={isSSH} on:click={() => setType("ssh")} disabled={running}>SSH 隧道</button>
+          <button class:active={isGroup} on:click={() => setType("group")} disabled={running}>线路组</button>
         </div>
       </div>
+      {#if isGroup}
+        <div class="field"><span class="lbl">策略</span>
+          <div class="seg sm full">
+            <button class:active={(instance.upstream.strategy ?? "failover") === "failover"} on:click={() => setStrategy("failover")} disabled={running} title="按顺序使用成员线路，失败时自动切换到下一条">故障转移</button>
+            <button class:active={instance.upstream.strategy === "race"} on:click={() => setStrategy("race")} disabled={running} title="每个连接同时尝试多条线路，最快建立者胜出（加速）">竞速</button>
+            <button class:active={instance.upstream.strategy === "roundrobin"} on:click={() => setStrategy("roundrobin")} disabled={running} title="连接轮流分配到各成员线路（负载均衡）">负载均衡</button>
+          </div>
+        </div>
+        <div class="field"><span class="lbl">成员线路（按顺序作为优先级）</span>
+          {#if memberCandidates.length === 0}
+            <div class="note warn-note">还没有可加入的线路 —— 先创建 SSH / SOCKS5 线路，再回来把它们加入组。</div>
+          {:else}
+            <div class="members">
+              {#each memberCandidates as cand (cand.id)}
+                <label class="member">
+                  <input type="checkbox"
+                    checked={instance.upstream.memberIds?.includes(cand.id) ?? false}
+                    on:change={(e) => toggleMember(cand.id, e.currentTarget.checked)}
+                    disabled={running} />
+                  <span class="mname">{cand.name || cand.id}</span>
+                  <span class="mmeta mono">{cand.upstream.type === "ssh" ? "SSH" : "SOCKS5"} · {cand.upstream.host || "未配置"}</span>
+                </label>
+              {/each}
+            </div>
+          {/if}
+        </div>
+      {:else}
       <div class="grid gcols">
         <label class="field g-host"><span class="lbl">服务器 IP / 主机</span>
           <input bind:value={instance.upstream.host} disabled={running} placeholder={isSSH ? "server.example.com" : "127.0.0.1"} /></label>
         <label class="field g-port"><span class="lbl">端口</span><input type="number" bind:value={instance.upstream.port} disabled={running} /></label>
       </div>
+      {/if}
       {#if isSSH}
         <div class="grid gcols">
           <label class="field g-host"><span class="lbl">账户</span><input bind:value={instance.upstream.username} disabled={running} placeholder="root" autocomplete="off" /></label>
@@ -146,6 +196,7 @@
       {/if}
       <div class="prow">
         <button class="btn btn-sm" on:click={onTest} disabled={testing || !canTest}>{testing ? "测试中…" : "测试上游"}</button>
+        {#if isGroup && !testMsg && !testErr}<span class="dim">测试使用已保存的成员配置，改动后请先保存</span>{/if}
         {#if testMsg}<span class="ok">✓ {testMsg}</span>{/if}
         {#if testErr}<span class="err">{testErr}</span>{/if}
       </div>
@@ -186,7 +237,7 @@
               <label class="field"><span class="lbl">私钥密码（若加密）</span><input type="password" bind:value={instance.upstream.passphrase} disabled={running} autocomplete="off" /></label>
             {/if}
             <label class="field"><span class="lbl">主机指纹 SHA256（防中间人，留空不校验）</span><input bind:value={instance.upstream.hostKey} disabled={running} placeholder="SHA256:…" autocomplete="off" /></label>
-          {:else}
+          {:else if !isGroup}
             <div class="grid">
               <label class="field"><span class="lbl">SOCKS5 用户名（可选）</span><input bind:value={instance.upstream.username} disabled={running} autocomplete="off" /></label>
               <label class="field"><span class="lbl">SOCKS5 密码（可选）</span><input type="password" bind:value={instance.upstream.password} disabled={running} autocomplete="off" /></label>
@@ -285,6 +336,13 @@
   .note code { padding: 1px 5px; border-radius: 4px; background: var(--input); }
   .warn-note { background: var(--amber-soft); border: 1px solid rgba(251,191,36,0.3); color: var(--amber); }
   .err-note { background: var(--red-soft); border: 1px solid rgba(248,113,113,0.3); color: var(--red); }
+
+  .members { display: flex; flex-direction: column; gap: 4px; }
+  .member { display: flex; align-items: center; gap: 9px; padding: 7px 10px; border: 1px solid var(--border); border-radius: 8px; background: var(--input); cursor: pointer; font-size: 12.5px; }
+  .member:hover { border-color: var(--border-strong); }
+  .member input { width: auto; }
+  .mname { font-weight: 600; color: var(--text); }
+  .mmeta { font-size: 11px; color: var(--faint); margin-left: auto; }
 
   .steps { margin-top: 10px; }
   .steps .lbl { margin-bottom: 6px; }

@@ -7,7 +7,7 @@
   import type { Config, Instance, PlatformInfo } from "./lib/types";
 
   let config: Config = { version: 2, instances: [], logLevel: "info" };
-  let platform: PlatformInfo = { os: "", tunSupported: false, isAdmin: false };
+  let platform: PlatformInfo = { os: "", tunSupported: false, isAdmin: false, vaultSupported: false };
   let selectedId = "";
   let saving = false, saveMsg = "", saveErr = "", busy = false;
   let showLog = false;
@@ -95,13 +95,19 @@
             <span class="led" data-tone={tone(inst.id)}></span>
             <span class="itxt">
               <span class="iname">{inst.name || "未命名"}</span>
-              <span class="imeta mono">:{inst.listen.port}{inst.tun.enabled ? " · NIC" : ""}</span>
+              <span class="imeta mono">:{inst.listen.port}{inst.upstream.type === "group" ? " · 组" : ""}{inst.tun.enabled ? " · NIC" : ""}</span>
             </span>
             {#if !inst.enabled}<span class="off" title="不参与全部启动">⊘</span>{/if}
           </button>
         {/each}
       </div>
       <button class="add" on:click={addInstance}>+ 添加线路</button>
+      {#if platform.vaultSupported}
+        <label class="vault" title="开启后，密码 / 私钥保存到 Windows 凭据管理器，config.json 中仅保留占位符">
+          <input type="checkbox" bind:checked={config.encryptCredentials} on:change={save} />
+          <span>凭据加密存储</span>
+        </label>
+      {/if}
     </aside>
 
     <section class="main">
@@ -110,6 +116,7 @@
           <InstanceDetail
             bind:instance={config.instances[selectedIndex]}
             status={statusMap[selected.id]}
+            siblings={config.instances}
             {platform}
             on:start={(e) => startOne(e.detail)}
             on:stop={(e) => stopOne(e.detail)}
@@ -178,6 +185,9 @@
     margin-top: 6px; flex: none; transition: border-color 0.15s, color 0.15s;
   }
   .add:hover { border-color: var(--accent); color: var(--accent); }
+  .vault { display: flex; align-items: center; gap: 8px; padding: 10px 8px 2px; font-size: 12px; color: var(--muted); cursor: pointer; flex: none; }
+  .vault input { width: auto; margin: 0; }
+  .vault:hover { color: var(--text); }
 
   .main { flex: 1; overflow-y: auto; padding: 20px 22px; min-width: 0; }
   .empty { height: 100%; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 6px; color: var(--muted); }

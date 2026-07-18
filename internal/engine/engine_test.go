@@ -248,6 +248,41 @@ func TestLocalProxyAuthChallenge(t *testing.T) {
 	}
 }
 
+func TestGroupFailoverThroughDeadMember(t *testing.T) {
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, "via-group")
+	}))
+	defer target.Close()
+
+	// Member 1 is a closed port; member 2 is a live SOCKS5 server.
+	dead := freePort(t)
+	sAddr, sLn := startSOCKS5(t, nil)
+	live := socksUpstream(sAddr, "", "")
+	live.ID = "live"
+	group := config.UpstreamConfig{
+		ID: "grp", Type: config.UpstreamGroup, Strategy: config.StrategyFailover,
+		Members: []config.UpstreamConfig{
+			{ID: "dead", Type: "socks5", Host: "127.0.0.1", Port: dead},
+			live,
+		},
+	}
+	_, proxyURL := startEngine(t, group, nil)
+
+	client := proxyClient(t, proxyURL, nil)
+	resp, err := client.Get(target.URL)
+	if err != nil {
+		t.Fatalf("GET via group proxy: %v", err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+	if string(body) != "via-group" {
+		t.Fatalf("body = %q, want via-group", body)
+	}
+	if sLn.accepts.Load() == 0 {
+		t.Fatal("expected traffic to fail over to the live member")
+	}
+}
+
 func TestStopReleasesPort(t *testing.T) {
 	sAddr, _ := startSOCKS5(t, nil)
 	port := freePort(t)

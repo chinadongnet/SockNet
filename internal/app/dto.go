@@ -10,9 +10,10 @@ type TestResult struct {
 // PlatformInfo tells the UI what the current OS supports, so it can gate and
 // annotate the virtual-NIC feature.
 type PlatformInfo struct {
-	OS           string `json:"os"`
-	TunSupported bool   `json:"tunSupported"`
-	IsAdmin      bool   `json:"isAdmin"`
+	OS             string `json:"os"`
+	TunSupported   bool   `json:"tunSupported"`
+	IsAdmin        bool   `json:"isAdmin"`
+	VaultSupported bool   `json:"vaultSupported"` // OS credential vault available (Windows)
 }
 
 // IPResult is the public (exit) IP as seen through the upstream.

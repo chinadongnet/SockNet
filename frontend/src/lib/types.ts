@@ -13,7 +13,7 @@ export interface ListenConfig {
 
 export interface UpstreamConfig {
   id: string;
-  type: string; // "socks5" | "ssh"
+  type: string; // "socks5" | "ssh" | "group"
   host: string;
   port: number;
   username?: string;
@@ -21,6 +21,9 @@ export interface UpstreamConfig {
   privateKey?: string;
   passphrase?: string;
   hostKey?: string;
+  // group-specific: aggregate other lines for failover / racing / balancing
+  strategy?: string; // "failover" | "race" | "roundrobin"
+  memberIds?: string[];
 }
 
 export interface TunConfig {
@@ -46,6 +49,7 @@ export interface Config {
   version: number;
   instances: Instance[];
   logLevel: string;
+  encryptCredentials?: boolean;
 }
 
 export interface StatsSnapshot {
@@ -75,6 +79,7 @@ export interface PlatformInfo {
   os: string;
   tunSupported: boolean;
   isAdmin: boolean;
+  vaultSupported: boolean;
 }
 
 export interface TestResult {

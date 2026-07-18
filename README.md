@@ -16,6 +16,7 @@
 - **上游两种**：
   - **SSH 隧道**：提供服务器 IP、账户、以及**密码或私钥（证书）**，通过 SSH 连接直接转发（等价 `ssh -D` 动态转发），服务器无需另装 SOCKS5。可选主机指纹 `SHA256` 校验防中间人。私钥支持 PEM 内容或本地文件路径，可带 passphrase。
   - **SOCKS5**：连接已有 SOCKS5 代理，可选用户名/密码（RFC 1929）。
+- **线路组（加速/容灾）**：把多条已配置线路聚合成一条虚拟线路，三种策略——**故障转移**（按优先级顺序，失败自动切换并进入冷却）、**竞速**（每个连接并发拨号、最快者胜出）、**负载均衡**（连接轮转分配）。组本身也有独立代理端口/虚拟网卡。
 - **本地 HTTP 代理**：HTTPS **CONNECT** 隧道 + 普通 **HTTP** 转发；可选本地代理认证。
 - **虚拟网卡 / 全局模式（Windows）**：为线路创建一块 TUN 虚拟网卡（Wintun + gVisor 用户态协议栈），把本机流量路由进去经上游转发，无需给每个程序单独设代理。每条线路有**独立的协议栈与 dialer**，多网卡可同时指向不同上游。路由接管可自动或手动。
 - **公网出口 IP 显示 + 测速**（下行 Mbps / 延迟），每线路独立。
@@ -34,11 +35,12 @@
 internal/
   core/            接口契约：Dialer / Upstream / PacketDialer / Connector / Events / State
     httpproxy/     本机 HTTP 代理（CONNECT 隧道 + 转发 + 认证）
-    upstream/      SSH / SOCKS5 / Direct 上游实现
+    upstream/      SSH / SOCKS5 / Direct / Group（故障转移·竞速·负载均衡）上游实现
     stats/         原子计数 + 活动连接注册表（优雅停用）
     tunstack/      虚拟网卡：Wintun 设备 + gVisor 协议栈 + 路由配置（Windows）
   engine/          单线路生命周期（Engine）+ 多线路管理（Supervisor）
-  config/          配置结构 / 校验 / 便携持久化 / v1→v2 迁移
+  config/          配置结构 / 校验 / 便携持久化 / v1→v2 迁移 / 凭据封装
+  secrets/         系统凭据保管库（Windows 凭据管理器，advapi32 Cred*）
   logging/         有界日志环形缓冲 + 按线路前缀
 app/               Wails 绑定层 + 事件适配器（唯一的 Wails 依赖处）
 frontend/          Svelte + TypeScript 界面
@@ -77,7 +79,7 @@ go test ./...        # 核心引擎测试（无需外部依赖）
 
 - **自动接管路由**（默认）：分配网卡 IP/DNS，加旁路路由排除上游服务器（防回环），再用 `0.0.0.0/1`+`128.0.0.0/1` 把默认路由指向网卡；停止即恢复。
 - **手动模式**：只建网卡与协议栈，**不执行任何 netsh / PowerShell / route**，把要执行的命令显示在「路由步骤」里由你手动执行。
-- **DNS** 经上游以 DNS-over-TCP 解析。**TCP 全量**代理；**UDP 暂不支持**（DNS 除外），QUIC/HTTP3 回退 TCP。
+- **TCP 全量**代理。**UDP**：SOCKS5 上游经 **UDP ASSOCIATE** 全量转发（QUIC/HTTP3、游戏等可用）；SSH 协议不支持 UDP 转发，仅 DNS 以 DNS-over-TCP 通过，其余 UDP 回退 TCP。**DNS** 一律经上游解析（UDP 中继或 DNS-over-TCP）。
 
 ## 配置文件
 
@@ -94,7 +96,8 @@ go test ./...        # 核心引擎测试（无需外部依赖）
 
 ## 安全说明
 
-- 配置（含密码/私钥）以明文 JSON 存于 exe 目录，与 clash/v2ray 等同类工具一致；请妥善保管，勿提交到版本库（已默认忽略）。后续可用 Windows 凭据管理器加固。
+- 默认配置（含密码/私钥）以明文 JSON 存于 exe 目录，与 clash/v2ray 等同类工具一致；请妥善保管，勿提交到版本库（已默认忽略）。
+- **凭据加密存储**（左侧栏开关）：开启后密码/私钥/passphrase 写入 **Windows 凭据管理器**（当前用户 DPAPI 加密），`config.json` 中仅保留 `@wincred` 占位符；大私钥自动分块存储。注意开启后配置不再可整体便携迁移（凭据跟随 Windows 用户）。
 - 本地代理默认仅监听 `127.0.0.1`。
 - SSH 主机指纹默认不校验（会告警）；填入 `SHA256:` 指纹可防中间人。
 
@@ -105,9 +108,13 @@ go test ./...        # 核心引擎测试（无需外部依赖）
 - [x] 多线路：每线路独立 HTTP 代理端口
 - [x] 虚拟网卡 / 全局模式（Windows，TCP + DNS）；每线路独立网卡
 - [x] 公网出口 IP 显示 + 测速
-- [ ] 多线路 fallback / 竞速 / 负载均衡（加速）
-- [ ] 全局模式 UDP 全量支持
-- [ ] 凭据加密存储（Windows 凭据管理器）
+- [x] 多线路 fallback / 竞速 / 负载均衡（线路组）
+- [x] 全局模式 UDP 全量支持（SOCKS5 上游，UDP ASSOCIATE）
+- [x] 凭据加密存储（Windows 凭据管理器，可选）
+
+## 更新日志
+
+见 [CHANGELOG.md](CHANGELOG.md)；各版本安装包见 [Releases](https://github.com/chinadongnet/SockNet/releases)。
 
 ## 许可
 

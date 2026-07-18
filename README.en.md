@@ -28,6 +28,11 @@ lines individually; once a line is up it shows its **public exit IP** and can be
     optional passphrase.
   - **SOCKS5** — connect to an existing SOCKS5 proxy, optional user/pass
     (RFC 1929).
+- **Line groups (acceleration / resilience)** — aggregate several configured
+  lines into one virtual line with three strategies: **failover** (priority
+  order with automatic switchover and cooldown), **race** (dial members
+  concurrently per connection, fastest wins), and **round-robin** (load
+  balancing). A group has its own proxy port / virtual NIC like any line.
 - **Local HTTP proxy** — HTTPS **CONNECT** tunneling + plain **HTTP**
   forwarding; optional local proxy authentication.
 - **Virtual NIC / global mode (Windows)** — create a TUN adapter (Wintun + a
@@ -55,11 +60,12 @@ Only `main.go` and `internal/app` are Wails-aware.
 internal/
   core/            Contracts: Dialer / Upstream / PacketDialer / Connector / Events / State
     httpproxy/     Local HTTP proxy (CONNECT tunnel + forward + auth)
-    upstream/      SSH / SOCKS5 / Direct upstream implementations
+    upstream/      SSH / SOCKS5 / Direct / Group (failover·race·round-robin) upstreams
     stats/         Atomic counters + active-connection registry (graceful stop)
     tunstack/      Virtual NIC: Wintun device + gVisor netstack + route config (Windows)
   engine/          Single-line lifecycle (Engine) + multi-line management (Supervisor)
-  config/          Config schema / validation / portable persistence / v1->v2 migration
+  config/          Config schema / validation / portable persistence / credential sealing
+  secrets/         OS credential vault (Windows Credential Manager, advapi32 Cred*)
   logging/         Bounded ring buffer + per-line prefixing
 app/               Wails binding layer + event adapter (the only Wails dependency)
 frontend/          Svelte + TypeScript UI
@@ -114,9 +120,11 @@ go test ./...        # core engine tests (no external dependencies)
 - **Manual mode**: only creates the adapter and netstack, runs **no netsh /
   PowerShell / route**, and shows the commands for you to run under "Route
   steps".
-- **DNS** is resolved through the upstream via DNS-over-TCP. **All TCP** is
-  proxied; **UDP is not yet supported** (except DNS), so QUIC/HTTP3 falls back
-  to TCP.
+- **All TCP** is proxied. **UDP**: SOCKS5 upstreams relay all UDP via **UDP
+  ASSOCIATE** (QUIC/HTTP3, games, etc.); the SSH protocol has no UDP
+  forwarding, so only DNS passes (as DNS-over-TCP) and other UDP falls back to
+  TCP. **DNS** always resolves through the upstream (UDP relay or
+  DNS-over-TCP).
 
 ## Configuration file
 
@@ -137,9 +145,14 @@ local HTTP proxy for exit IP and latency:
 
 ## Security notes
 
-- Config (including passwords/keys) is stored as plain JSON next to the exe, as
-  with clash/v2ray-style tools; keep it safe and out of version control (ignored
-  by default). Windows Credential Manager storage is a future hardening step.
+- By default, config (including passwords/keys) is stored as plain JSON next to
+  the exe, as with clash/v2ray-style tools; keep it safe and out of version
+  control (ignored by default).
+- **Encrypted credential storage** (sidebar toggle): passwords / private keys /
+  passphrases move into the **Windows Credential Manager** (DPAPI-encrypted per
+  user), leaving only `@wincred` placeholders in `config.json`; large keys are
+  chunked automatically. Note the config is no longer fully portable while
+  enabled (credentials stay with the Windows user).
 - The local proxy binds to `127.0.0.1` only by default.
 - SSH host keys are not verified by default (a warning is logged); provide a
   `SHA256:` fingerprint to prevent MITM.
@@ -151,9 +164,14 @@ local HTTP proxy for exit IP and latency:
 - [x] Multiple lines: a dedicated HTTP proxy port per line
 - [x] Virtual NIC / global mode (Windows, TCP + DNS); per-line NIC
 - [x] Per-line public exit IP + speed test
-- [ ] Multi-line fallback / racing / load balancing
-- [ ] Full UDP support in global mode
-- [ ] Encrypted credential storage (Windows Credential Manager)
+- [x] Multi-line fallback / racing / load balancing (line groups)
+- [x] Full UDP support in global mode (SOCKS5 upstreams, UDP ASSOCIATE)
+- [x] Encrypted credential storage (Windows Credential Manager, optional)
+
+## Changelog
+
+See [CHANGELOG.md](CHANGELOG.md); downloadable builds are on the
+[Releases](https://github.com/chinadongnet/SockNet/releases) page.
 
 ## License
 

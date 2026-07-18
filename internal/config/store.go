@@ -10,10 +10,15 @@ import (
 
 const configFileName = "config.json"
 
-// Store loads and persists the configuration file atomically.
+// Store loads and persists the configuration file atomically. Sensitive values
+// are moved to the OS credential vault when the config enables it.
 type Store struct {
-	path string
+	path  string
+	vault Vault
 }
+
+// SetVault replaces the credential vault backend (tests use an in-memory one).
+func (s *Store) SetVault(v Vault) { s.vault = v }
 
 // NewStore creates a Store pointing at config.json in the executable's own
 // directory (portable: the config travels with the exe). Falls back to the
@@ -23,12 +28,12 @@ func NewStore() (*Store, error) {
 	if exe, err := os.Executable(); err == nil {
 		dir = filepath.Dir(exe)
 	}
-	return &Store{path: filepath.Join(dir, configFileName)}, nil
+	return &Store{path: filepath.Join(dir, configFileName), vault: systemVault{}}, nil
 }
 
 // NewStoreAt creates a Store backed by an explicit file path (used in tests).
 func NewStoreAt(path string) *Store {
-	return &Store{path: path}
+	return &Store{path: path, vault: systemVault{}}
 }
 
 // Path returns the config file path.
@@ -62,6 +67,11 @@ func (s *Store) Load() (Config, error) {
 		cfg.LogLevel = DefaultLogLevel
 	}
 	cfg.Version = CurrentVersion
+	// Resolve credential-vault placeholders back into memory so the engine and
+	// the UI see real values.
+	if err := unsealSecrets(&cfg, s.vault); err != nil {
+		return Config{}, err
+	}
 	return cfg, nil
 }
 
@@ -99,7 +109,28 @@ func (s *Store) Save(cfg Config) error {
 	if err := cfg.Validate(); err != nil {
 		return fmt.Errorf("invalid config: %w", err)
 	}
+	// Work on a copy: sealing and stripping below must not mutate the caller's
+	// in-memory config (the UI and supervisor keep using the plaintext values).
+	cfg = cfg.clone()
 	cfg.Version = CurrentVersion
+
+	// Group members are resolved from MemberIDs at start time; don't persist the
+	// resolved copies (they would duplicate other lines' credentials on disk).
+	for i := range cfg.Instances {
+		if u := &cfg.Instances[i].Upstream; u.Type == UpstreamGroup && len(u.MemberIDs) > 0 {
+			u.Members = nil
+		}
+	}
+
+	// Move secrets into the OS credential vault, or restore plaintext storage
+	// (clearing stale vault entries) when the option is off.
+	if cfg.EncryptCredentials && s.vault.Supported() {
+		if err := sealSecrets(&cfg, s.vault); err != nil {
+			return err
+		}
+	} else if s.vault.Supported() {
+		pruneVault(s.vault, nil)
+	}
 
 	dir := filepath.Dir(s.path)
 	if err := os.MkdirAll(dir, 0o755); err != nil {

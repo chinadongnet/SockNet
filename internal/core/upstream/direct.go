@@ -33,4 +33,14 @@ func (d *Direct) Type() string { return "direct" }
 // Check for Direct is a no-op success: there is no upstream to probe.
 func (d *Direct) Check(ctx context.Context) error { return nil }
 
-var _ core.Upstream = (*Direct)(nil)
+// ListenPacket opens a local UDP socket (implements core.PacketDialer); the
+// address parameter is the flow destination and needs no pre-binding here.
+func (d *Direct) ListenPacket(ctx context.Context, network, address string) (net.PacketConn, error) {
+	var lc net.ListenConfig
+	return lc.ListenPacket(ctx, network, "")
+}
+
+var (
+	_ core.Upstream     = (*Direct)(nil)
+	_ core.PacketDialer = (*Direct)(nil)
+)

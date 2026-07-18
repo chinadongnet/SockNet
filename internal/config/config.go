@@ -28,6 +28,11 @@ type Config struct {
 	Version   int        `json:"version"`
 	Instances []Instance `json:"instances"`
 	LogLevel  string     `json:"logLevel"`
+
+	// EncryptCredentials moves passwords / private keys / passphrases out of
+	// this file into the OS credential vault (Windows Credential Manager) on
+	// save, leaving only placeholders on disk. Ignored on unsupported platforms.
+	EncryptCredentials bool `json:"encryptCredentials,omitempty"`
 }
 
 // Instance is one upstream + its local HTTP proxy + its optional virtual NIC.
@@ -97,6 +102,15 @@ const (
 	UpstreamSOCKS5 = "socks5"
 	UpstreamSSH    = "ssh"
 	UpstreamDirect = "direct"
+	UpstreamGroup  = "group"
+)
+
+// Group strategies: how a group upstream picks among its member lines.
+const (
+	StrategyFailover   = "failover"   // try members in order, fall back on failure
+	StrategyRace       = "race"       // dial members concurrently, first success wins
+	StrategyRoundRobin = "roundrobin" // rotate members per connection (load balancing)
+	DefaultStrategy    = StrategyFailover
 )
 
 // UpstreamConfig describes a single upstream the local listener dials through.
@@ -117,6 +131,12 @@ type UpstreamConfig struct {
 	PrivateKey string `json:"privateKey,omitempty"` // PEM private key / certificate contents (or a file path).
 	Passphrase string `json:"passphrase,omitempty"` // optional passphrase protecting the private key.
 	HostKey    string `json:"hostKey,omitempty"`    // optional SHA256 host fingerprint ("SHA256:..."); empty = accept any (logged).
+
+	// Group-specific (Type == "group"): a virtual upstream that dials through
+	// several other lines' upstreams for failover / racing / load balancing.
+	Strategy  string           `json:"strategy,omitempty"`  // "failover" | "race" | "roundrobin"; empty = failover.
+	MemberIDs []string         `json:"memberIds,omitempty"` // instance IDs whose upstreams are the group members.
+	Members   []UpstreamConfig `json:"members,omitempty"`   // resolved member configs; filled at start time, stripped on save.
 }
 
 // BasicAuth holds credentials for HTTP Basic authentication.
@@ -185,6 +205,11 @@ func (c Config) Validate() error {
 		if err := inst.Validate(); err != nil {
 			return fmt.Errorf("instance %s: %w", label, err)
 		}
+		if inst.Upstream.Type == UpstreamGroup {
+			if err := c.validateGroupRefs(inst); err != nil {
+				return fmt.Errorf("instance %s: %w", label, err)
+			}
+		}
 		if !inst.Enabled {
 			continue
 		}
@@ -239,8 +264,106 @@ func (inst Instance) Validate() error {
 	return nil
 }
 
+// validateGroupRefs checks that a group instance's member references point at
+// existing, non-group instances (cross-instance — needs the whole config).
+func (c Config) validateGroupRefs(inst Instance) error {
+	byID := map[string]Instance{}
+	for _, other := range c.Instances {
+		byID[other.ID] = other
+	}
+	for _, mid := range inst.Upstream.MemberIDs {
+		if mid == inst.ID {
+			return errors.New("group cannot include itself as a member")
+		}
+		member, ok := byID[mid]
+		if !ok {
+			return fmt.Errorf("group member %q does not exist", mid)
+		}
+		if member.Upstream.Type == UpstreamGroup {
+			return fmt.Errorf("group member %q is itself a group (nesting is not supported)", mid)
+		}
+	}
+	return nil
+}
+
+// ResolveInstance returns a copy of inst with group member references resolved
+// into concrete member upstream configs, ready to hand to the engine. Non-group
+// instances are returned unchanged.
+func (c Config) ResolveInstance(inst Instance) (Instance, error) {
+	up, err := c.ResolveUpstream(inst.Upstream)
+	if err != nil {
+		return inst, err
+	}
+	inst.Upstream = up
+	return inst, nil
+}
+
+// ResolveUpstream fills a group upstream's Members from its MemberIDs using the
+// referenced instances' upstream configs (member display names come from the
+// referenced instances). Non-group upstreams are returned unchanged.
+func (c Config) ResolveUpstream(u UpstreamConfig) (UpstreamConfig, error) {
+	if u.Type != UpstreamGroup {
+		return u, nil
+	}
+	byID := map[string]Instance{}
+	for _, inst := range c.Instances {
+		byID[inst.ID] = inst
+	}
+	members := make([]UpstreamConfig, 0, len(u.MemberIDs))
+	for _, mid := range u.MemberIDs {
+		inst, ok := byID[mid]
+		if !ok {
+			return u, fmt.Errorf("group member %q does not exist", mid)
+		}
+		if inst.Upstream.Type == UpstreamGroup {
+			return u, fmt.Errorf("group member %q is itself a group (nesting is not supported)", mid)
+		}
+		m := inst.Upstream
+		if inst.Name != "" {
+			m.ID = inst.Name
+		}
+		members = append(members, m)
+	}
+	u.Members = members
+	return u, nil
+}
+
+// BypassHosts returns the upstream server hosts that must be excluded from a
+// TUN default route to avoid a routing loop: the single host for a plain
+// upstream, or every member's host for a group.
+func (u UpstreamConfig) BypassHosts() []string {
+	if u.Type != UpstreamGroup {
+		return []string{u.Host}
+	}
+	hosts := make([]string, 0, len(u.Members))
+	for _, m := range u.Members {
+		hosts = append(hosts, m.Host)
+	}
+	return hosts
+}
+
 // Validate checks a single upstream configuration.
 func (u UpstreamConfig) Validate() error {
+	if u.Type == UpstreamGroup {
+		switch u.Strategy {
+		case "", StrategyFailover, StrategyRace, StrategyRoundRobin:
+		default:
+			return fmt.Errorf("unsupported group strategy %q (expected %q, %q or %q)",
+				u.Strategy, StrategyFailover, StrategyRace, StrategyRoundRobin)
+		}
+		if len(u.MemberIDs) == 0 && len(u.Members) == 0 {
+			return errors.New("group needs at least one member line")
+		}
+		for i, m := range u.Members {
+			if m.Type == UpstreamGroup {
+				return errors.New("group members cannot be groups")
+			}
+			if err := m.Validate(); err != nil {
+				return fmt.Errorf("member %d: %w", i+1, err)
+			}
+		}
+		return nil
+	}
 	if u.Host == "" {
 		return errors.New("host must not be empty")
 	}
@@ -261,7 +384,7 @@ func (u UpstreamConfig) Validate() error {
 			return errors.New("ssh requires a password or a private key")
 		}
 	default:
-		return fmt.Errorf("unsupported type %q (expected %q or %q)", u.Type, UpstreamSOCKS5, UpstreamSSH)
+		return fmt.Errorf("unsupported type %q (expected %q, %q or %q)", u.Type, UpstreamSOCKS5, UpstreamSSH, UpstreamGroup)
 	}
 	return nil
 }
