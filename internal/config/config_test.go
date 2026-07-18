@@ -55,6 +55,27 @@ func TestValidate_InstanceErrors(t *testing.T) {
 	}
 }
 
+func TestValidate_DisabledDraftAllowed(t *testing.T) {
+	// A disabled instance missing credentials (an imported server not yet
+	// configured) must not block saving; enabling it surfaces the error.
+	c := validCfg()
+	draft := DefaultInstance(1)
+	draft.ID = "draft"
+	draft.Enabled = false
+	draft.Listen.Port = 0                                                                            // would be invalid if enabled
+	draft.Upstream = UpstreamConfig{ID: "draft", Type: "ssh", Host: "h", Port: 22, Username: "root"} // no password/key
+	c.Instances = append(c.Instances, draft)
+	if err := c.Validate(); err != nil {
+		t.Fatalf("disabled draft should be allowed, got %v", err)
+	}
+
+	// Enabling the same incomplete instance must fail validation.
+	c.Instances[1].Enabled = true
+	if err := c.Validate(); err == nil {
+		t.Fatal("expected error once the incomplete instance is enabled")
+	}
+}
+
 func TestValidate_NoInstances(t *testing.T) {
 	c := Config{Version: CurrentVersion}
 	if err := c.Validate(); err == nil {
@@ -119,6 +140,109 @@ func TestValidate_SSH_Errors(t *testing.T) {
 				t.Fatalf("expected error for %s", tc.name)
 			}
 		})
+	}
+}
+
+// groupCfg builds a config with two normal lines plus a group line referencing
+// them.
+func groupCfg() Config {
+	c := validCfg()
+	second := validInstance()
+	second.ID = "u2"
+	second.Listen.Port = 19090
+	group := DefaultInstance(2)
+	group.ID = "g1"
+	group.Listen.Port = 19091
+	group.Upstream = UpstreamConfig{
+		ID: "g1", Type: UpstreamGroup, Strategy: StrategyFailover,
+		MemberIDs: []string{c.Instances[0].ID, "u2"},
+	}
+	c.Instances = append(c.Instances, second, group)
+	return c
+}
+
+func TestValidate_Group_OK(t *testing.T) {
+	if err := groupCfg().Validate(); err != nil {
+		t.Fatalf("expected valid group config, got %v", err)
+	}
+}
+
+func TestValidate_Group_Errors(t *testing.T) {
+	cases := []struct {
+		name   string
+		mutate func(*Config)
+	}{
+		{"unknown member", func(c *Config) { c.Instances[2].Upstream.MemberIDs = []string{"nope"} }},
+		{"self member", func(c *Config) { c.Instances[2].Upstream.MemberIDs = []string{"g1"} }},
+		{"no members", func(c *Config) { c.Instances[2].Upstream.MemberIDs = nil }},
+		{"bad strategy", func(c *Config) { c.Instances[2].Upstream.Strategy = "fastest" }},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c := groupCfg()
+			tc.mutate(&c)
+			if err := c.Validate(); err == nil {
+				t.Fatalf("expected error for %s", tc.name)
+			}
+		})
+	}
+}
+
+func TestValidate_Group_NestedRejected(t *testing.T) {
+	c := groupCfg()
+	// A second group referencing the first group must be rejected.
+	nested := DefaultInstance(3)
+	nested.ID = "g2"
+	nested.Listen.Port = 19092
+	nested.Upstream = UpstreamConfig{ID: "g2", Type: UpstreamGroup, MemberIDs: []string{"g1"}}
+	c.Instances = append(c.Instances, nested)
+	if err := c.Validate(); err == nil {
+		t.Fatal("expected error for nested group")
+	}
+}
+
+func TestResolveInstance_FillsMembers(t *testing.T) {
+	c := groupCfg()
+	resolved, err := c.ResolveInstance(c.Instances[2])
+	if err != nil {
+		t.Fatalf("resolve: %v", err)
+	}
+	if len(resolved.Upstream.Members) != 2 {
+		t.Fatalf("members = %d, want 2", len(resolved.Upstream.Members))
+	}
+	if resolved.Upstream.Members[0].Host != "127.0.0.1" {
+		t.Errorf("member host not copied: %+v", resolved.Upstream.Members[0])
+	}
+	// Member labels come from the referenced instances' names.
+	if resolved.Upstream.Members[0].ID != c.Instances[0].Name {
+		t.Errorf("member label = %q, want %q", resolved.Upstream.Members[0].ID, c.Instances[0].Name)
+	}
+	if len(resolved.Upstream.BypassHosts()) != 2 {
+		t.Errorf("bypass hosts = %v, want both member hosts", resolved.Upstream.BypassHosts())
+	}
+}
+
+func TestStore_SaveStripsResolvedMembers(t *testing.T) {
+	s := NewStoreAt(filepath.Join(t.TempDir(), "config.json"))
+	c := groupCfg()
+	// Simulate a config that arrives with members resolved.
+	resolved, err := c.ResolveUpstream(c.Instances[2].Upstream)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.Instances[2].Upstream = resolved
+	if err := s.Save(c); err != nil {
+		t.Fatalf("save: %v", err)
+	}
+	got, err := s.Load()
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	if len(got.Instances[2].Upstream.Members) != 0 {
+		t.Errorf("resolved members persisted to disk: %+v", got.Instances[2].Upstream.Members)
+	}
+	if len(got.Instances[2].Upstream.MemberIDs) != 2 {
+		t.Errorf("memberIds not persisted: %+v", got.Instances[2].Upstream.MemberIDs)
 	}
 }
 

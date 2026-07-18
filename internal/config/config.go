@@ -28,6 +28,38 @@ type Config struct {
 	Version   int        `json:"version"`
 	Instances []Instance `json:"instances"`
 	LogLevel  string     `json:"logLevel"`
+
+	// Credentials is a reusable library of auth accounts (username + password
+	// and/or private key). A line can reference one by ID instead of typing
+	// credentials inline, so the same SSH key/password is configured once and
+	// shared across many lines.
+	Credentials []Credential `json:"credentials,omitempty"`
+	// DefaultCredentialID, if set, is the account newly added lines use by
+	// default. Must reference an existing credential.
+	DefaultCredentialID string `json:"defaultCredentialId,omitempty"`
+
+	// EncryptCredentials moves passwords / private keys / passphrases out of
+	// this file into the OS credential vault (Windows Credential Manager) on
+	// save, leaving only placeholders on disk. Ignored on unsupported platforms.
+	EncryptCredentials bool `json:"encryptCredentials,omitempty"`
+
+	// VaultNamespace scopes this config's credential-vault entries so two
+	// portable copies/profiles never collide or prune each other's secrets. It
+	// is generated once when encryption is first enabled and travels in the file
+	// (it is not itself a secret).
+	VaultNamespace string `json:"vaultNamespace,omitempty"`
+}
+
+// Credential is a named, reusable auth account. It carries a username plus
+// auth material (a password and/or a private key with optional passphrase);
+// host-key fingerprints stay per-line since they are per-server, not per-account.
+type Credential struct {
+	ID         string `json:"id"`
+	Name       string `json:"name"`
+	Username   string `json:"username,omitempty"`
+	Password   string `json:"password,omitempty"`
+	PrivateKey string `json:"privateKey,omitempty"` // PEM contents or a file path.
+	Passphrase string `json:"passphrase,omitempty"`
 }
 
 // Instance is one upstream + its local HTTP proxy + its optional virtual NIC.
@@ -35,6 +67,7 @@ type Instance struct {
 	ID       string         `json:"id"`
 	Name     string         `json:"name"`
 	Enabled  bool           `json:"enabled"`
+	Note     string         `json:"note,omitempty"` // free-form server info (OS, services, alt IP); not used by the engine.
 	Upstream UpstreamConfig `json:"upstream"`
 	Listen   ListenConfig   `json:"listen"`
 	Tun      TunConfig      `json:"tun"`
@@ -97,6 +130,15 @@ const (
 	UpstreamSOCKS5 = "socks5"
 	UpstreamSSH    = "ssh"
 	UpstreamDirect = "direct"
+	UpstreamGroup  = "group"
+)
+
+// Group strategies: how a group upstream picks among its member lines.
+const (
+	StrategyFailover   = "failover"   // try members in order, fall back on failure
+	StrategyRace       = "race"       // dial members concurrently, first success wins
+	StrategyRoundRobin = "roundrobin" // rotate members per connection (load balancing)
+	DefaultStrategy    = StrategyFailover
 )
 
 // UpstreamConfig describes a single upstream the local listener dials through.
@@ -113,10 +155,21 @@ type UpstreamConfig struct {
 	Username string `json:"username,omitempty"`
 	Password string `json:"password,omitempty"`
 
+	// CredentialID, when set, references a reusable auth account (Config.Credentials)
+	// that supplies the username + auth material at resolve time; the inline
+	// Username/Password/PrivateKey/Passphrase are then left empty in the UI.
+	CredentialID string `json:"credentialId,omitempty"`
+
 	// SSH-specific (Type == "ssh").
 	PrivateKey string `json:"privateKey,omitempty"` // PEM private key / certificate contents (or a file path).
 	Passphrase string `json:"passphrase,omitempty"` // optional passphrase protecting the private key.
 	HostKey    string `json:"hostKey,omitempty"`    // optional SHA256 host fingerprint ("SHA256:..."); empty = accept any (logged).
+
+	// Group-specific (Type == "group"): a virtual upstream that dials through
+	// several other lines' upstreams for failover / racing / load balancing.
+	Strategy  string           `json:"strategy,omitempty"`  // "failover" | "race" | "roundrobin"; empty = failover.
+	MemberIDs []string         `json:"memberIds,omitempty"` // instance IDs whose upstreams are the group members.
+	Members   []UpstreamConfig `json:"members,omitempty"`   // resolved member configs; filled at start time, stripped on save.
 }
 
 // BasicAuth holds credentials for HTTP Basic authentication.
@@ -165,6 +218,9 @@ func (c Config) Validate() error {
 	if len(c.Instances) == 0 {
 		return errors.New("at least one instance must be configured")
 	}
+	if err := c.validateCredentials(); err != nil {
+		return err
+	}
 	ports := map[int]string{}
 	tunNames := map[string]string{}
 	tunAddrs := map[string]string{}
@@ -182,11 +238,23 @@ func (c Config) Validate() error {
 		}
 		ids[inst.ID] = true
 
-		if err := inst.Validate(); err != nil {
-			return fmt.Errorf("instance %s: %w", label, err)
-		}
+		// Disabled instances are inert drafts: the engine re-validates before
+		// it ever starts one, so a half-configured disabled line (e.g. a server
+		// imported without credentials yet) must not block saving the config.
+		// Only enabled lines get full validation and uniqueness checks.
 		if !inst.Enabled {
 			continue
+		}
+		// Validate the effective instance: resolve its credential + group
+		// members first, so an account-backed line is checked as it will run.
+		effective := inst
+		up, err := c.ResolveUpstream(inst.Upstream)
+		if err != nil {
+			return fmt.Errorf("instance %s: %w", label, err)
+		}
+		effective.Upstream = up
+		if err := effective.Validate(); err != nil {
+			return fmt.Errorf("instance %s: %w", label, err)
 		}
 		// Cross-instance uniqueness only matters for enabled instances.
 		if other, dup := ports[inst.Listen.Port]; dup {
@@ -204,6 +272,27 @@ func (c Config) Validate() error {
 			}
 			tunAddrs[t.Address] = label
 		}
+	}
+	return nil
+}
+
+// validateCredentials checks the auth-account library: unique non-empty IDs and
+// a default that references an existing account. Individual account contents are
+// checked when an enabled line uses one (via resolve-then-validate), so an
+// incomplete draft account does not block saving.
+func (c Config) validateCredentials() error {
+	seen := map[string]bool{}
+	for i, cr := range c.Credentials {
+		if cr.ID == "" {
+			return fmt.Errorf("credential #%d: missing id", i+1)
+		}
+		if seen[cr.ID] {
+			return fmt.Errorf("duplicate credential id %q", cr.ID)
+		}
+		seen[cr.ID] = true
+	}
+	if c.DefaultCredentialID != "" && !seen[c.DefaultCredentialID] {
+		return fmt.Errorf("default credential %q does not exist", c.DefaultCredentialID)
 	}
 	return nil
 }
@@ -239,8 +328,123 @@ func (inst Instance) Validate() error {
 	return nil
 }
 
+// credByID returns the credential with the given ID.
+func (c Config) credByID(id string) (Credential, bool) {
+	for _, cr := range c.Credentials {
+		if cr.ID == id {
+			return cr, true
+		}
+	}
+	return Credential{}, false
+}
+
+// applyCredential fills an upstream's username + auth material from its
+// referenced credential (Config.Credentials). The credential's username is used
+// only when non-empty, so a key-only account can be shared by lines that log in
+// as different users. Upstreams without a CredentialID are returned unchanged.
+func (c Config) applyCredential(u UpstreamConfig) (UpstreamConfig, error) {
+	if u.CredentialID == "" {
+		return u, nil
+	}
+	cr, ok := c.credByID(u.CredentialID)
+	if !ok {
+		return u, fmt.Errorf("认证账户 %q 不存在", u.CredentialID)
+	}
+	if cr.Username != "" {
+		u.Username = cr.Username
+	}
+	u.Password = cr.Password
+	u.PrivateKey = cr.PrivateKey
+	u.Passphrase = cr.Passphrase
+	return u, nil
+}
+
+// ResolveInstance returns a copy of inst with its credential reference and any
+// group member references resolved into concrete upstream configs, ready to hand
+// to the engine.
+func (c Config) ResolveInstance(inst Instance) (Instance, error) {
+	up, err := c.ResolveUpstream(inst.Upstream)
+	if err != nil {
+		return inst, err
+	}
+	inst.Upstream = up
+	return inst, nil
+}
+
+// ResolveUpstream produces the effective upstream: it applies a referenced auth
+// account, and for a group fills Members from its MemberIDs (each member also
+// getting its own account applied). Plain upstreams without a credential are
+// returned unchanged.
+func (c Config) ResolveUpstream(u UpstreamConfig) (UpstreamConfig, error) {
+	u, err := c.applyCredential(u)
+	if err != nil {
+		return u, err
+	}
+	if u.Type != UpstreamGroup {
+		return u, nil
+	}
+	byID := map[string]Instance{}
+	for _, inst := range c.Instances {
+		byID[inst.ID] = inst
+	}
+	members := make([]UpstreamConfig, 0, len(u.MemberIDs))
+	for _, mid := range u.MemberIDs {
+		inst, ok := byID[mid]
+		if !ok {
+			return u, fmt.Errorf("group member %q does not exist", mid)
+		}
+		if inst.Upstream.Type == UpstreamGroup {
+			return u, fmt.Errorf("group member %q is itself a group (nesting is not supported)", mid)
+		}
+		m, err := c.applyCredential(inst.Upstream)
+		if err != nil {
+			return u, fmt.Errorf("group member %q: %w", mid, err)
+		}
+		if inst.Name != "" {
+			m.ID = inst.Name
+		}
+		members = append(members, m)
+	}
+	u.Members = members
+	return u, nil
+}
+
+// BypassHosts returns the upstream server hosts that must be excluded from a
+// TUN default route to avoid a routing loop: the single host for a plain
+// upstream, or every member's host for a group.
+func (u UpstreamConfig) BypassHosts() []string {
+	if u.Type != UpstreamGroup {
+		return []string{u.Host}
+	}
+	hosts := make([]string, 0, len(u.Members))
+	for _, m := range u.Members {
+		hosts = append(hosts, m.Host)
+	}
+	return hosts
+}
+
 // Validate checks a single upstream configuration.
 func (u UpstreamConfig) Validate() error {
+	if u.Type == UpstreamGroup {
+		switch u.Strategy {
+		case "", StrategyFailover, StrategyRace, StrategyRoundRobin:
+		default:
+			return fmt.Errorf("unsupported group strategy %q (expected %q, %q or %q)",
+				u.Strategy, StrategyFailover, StrategyRace, StrategyRoundRobin)
+		}
+		if len(u.MemberIDs) == 0 && len(u.Members) == 0 {
+			return errors.New("group needs at least one member line")
+		}
+		for i, m := range u.Members {
+			if m.Type == UpstreamGroup {
+				return errors.New("group members cannot be groups")
+			}
+			if err := m.Validate(); err != nil {
+				return fmt.Errorf("member %d: %w", i+1, err)
+			}
+		}
+		return nil
+	}
 	if u.Host == "" {
 		return errors.New("host must not be empty")
 	}
@@ -261,7 +465,7 @@ func (u UpstreamConfig) Validate() error {
 			return errors.New("ssh requires a password or a private key")
 		}
 	default:
-		return fmt.Errorf("unsupported type %q (expected %q or %q)", u.Type, UpstreamSOCKS5, UpstreamSSH)
+		return fmt.Errorf("unsupported type %q (expected %q, %q or %q)", u.Type, UpstreamSOCKS5, UpstreamSSH, UpstreamGroup)
 	}
 	return nil
 }

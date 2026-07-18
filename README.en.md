@@ -28,6 +28,17 @@ lines individually; once a line is up it shows its **public exit IP** and can be
     optional passphrase.
   - **SOCKS5** — connect to an existing SOCKS5 proxy, optional user/pass
     (RFC 1929).
+- **Line groups (acceleration / resilience)** — aggregate several configured
+  lines into one virtual line with three strategies: **failover** (priority
+  order with automatic switchover and cooldown), **race** (dial members
+  concurrently per connection, fastest wins), and **round-robin** (load
+  balancing). A group has its own proxy port / virtual NIC like any line.
+- **Auth accounts (reusable credentials)** — manage reusable login credentials
+  (username + password / certificate) under "设置 · 认证账户" (Settings ·
+  Accounts), with an optional **default account**. Pick one from a dropdown when
+  configuring a line, so the same SSH key/password is set once and shared across
+  many lines — edit it in one place, all lines follow. A key-only account can
+  omit the username so each line supplies its own login name.
 - **Local HTTP proxy** — HTTPS **CONNECT** tunneling + plain **HTTP**
   forwarding; optional local proxy authentication.
 - **Virtual NIC / global mode (Windows)** — create a TUN adapter (Wintun + a
@@ -36,7 +47,16 @@ lines individually; once a line is up it shows its **public exit IP** and can be
   netstack and dialer, so multiple NICs can point at different upstreams
   simultaneously. Route takeover can be automatic or manual.
 - **Public exit IP display + speed test** (download Mbps / latency), per line.
+- **Dashboard** — config overview, per-line network status and exit IP, plus the
+  **copyable local proxy addresses** (copy button, or select + Ctrl+C).
+- **Statistics** — live aggregates over running lines: total-traffic KPIs,
+  per-line traffic share, upstream-type distribution, and a per-line breakdown.
 - Live state / traffic / connection count / uptime / logs.
+- **Config export / import** — export all lines to a JSON backup in one click, or
+  import from a file (imported lines load into the editor for review/completion
+  before you save). Each line has an optional **note** for OS, installed
+  services, alternate IPs, etc. Disabled lines save as **drafts** (no credentials
+  required yet), so you can keep a server address book and fill it in over time.
 - **Portable config** — `config.json` lives next to the exe and travels with it.
 
 ## UI
@@ -55,11 +75,12 @@ Only `main.go` and `internal/app` are Wails-aware.
 internal/
   core/            Contracts: Dialer / Upstream / PacketDialer / Connector / Events / State
     httpproxy/     Local HTTP proxy (CONNECT tunnel + forward + auth)
-    upstream/      SSH / SOCKS5 / Direct upstream implementations
+    upstream/      SSH / SOCKS5 / Direct / Group (failover·race·round-robin) upstreams
     stats/         Atomic counters + active-connection registry (graceful stop)
     tunstack/      Virtual NIC: Wintun device + gVisor netstack + route config (Windows)
   engine/          Single-line lifecycle (Engine) + multi-line management (Supervisor)
-  config/          Config schema / validation / portable persistence / v1->v2 migration
+  config/          Config schema / validation / portable persistence / credential sealing
+  secrets/         OS credential vault (Windows Credential Manager, advapi32 Cred*)
   logging/         Bounded ring buffer + per-line prefixing
 app/               Wails binding layer + event adapter (the only Wails dependency)
 frontend/          Svelte + TypeScript UI
@@ -114,16 +135,27 @@ go test ./...        # core engine tests (no external dependencies)
 - **Manual mode**: only creates the adapter and netstack, runs **no netsh /
   PowerShell / route**, and shows the commands for you to run under "Route
   steps".
-- **DNS** is resolved through the upstream via DNS-over-TCP. **All TCP** is
-  proxied; **UDP is not yet supported** (except DNS), so QUIC/HTTP3 falls back
-  to TCP.
+- **All TCP** is proxied. **UDP**: SOCKS5 upstreams relay all UDP via **UDP
+  ASSOCIATE** (QUIC/HTTP3, games, etc.); the SSH protocol has no UDP
+  forwarding, so only DNS passes (as DNS-over-TCP) and other UDP falls back to
+  TCP. **DNS** always resolves through the upstream (UDP relay or
+  DNS-over-TCP).
 
 ## Configuration file
 
 `config.json` lives **next to the exe** (portable). Its shape is
-`{ version, instances[], logLevel }`, where each instance holds
-`upstream / listen / tun`. **It may contain SSH private keys/passwords; it is
-excluded by `.gitignore` — never commit or share it.**
+`{ version, instances[], logLevel, encryptCredentials }`, where each instance
+holds `note / upstream / listen / tun`. **It may contain SSH private
+keys/passwords; it is excluded by `.gitignore` — never commit or share it.**
+
+The root also holds `credentials` (the auth-account library) and
+`defaultCredentialId`; a line's `upstream.credentialId` references one account.
+
+**Export / import**: the "导出" (Export) button in the top bar writes the current
+config to a JSON file (with plaintext credentials — a full backup, keep it
+safe); "导入" (Import) reads a JSON file into the editor for review before you
+save. See [`examples/config.example.json`](examples/config.example.json) for the
+format (SSH / SOCKS5 / line-group plus a referenced auth account).
 
 ## Test script
 
@@ -137,9 +169,14 @@ local HTTP proxy for exit IP and latency:
 
 ## Security notes
 
-- Config (including passwords/keys) is stored as plain JSON next to the exe, as
-  with clash/v2ray-style tools; keep it safe and out of version control (ignored
-  by default). Windows Credential Manager storage is a future hardening step.
+- By default, config (including passwords/keys) is stored as plain JSON next to
+  the exe, as with clash/v2ray-style tools; keep it safe and out of version
+  control (ignored by default).
+- **Encrypted credential storage** (sidebar toggle): passwords / private keys /
+  passphrases move into the **Windows Credential Manager** (DPAPI-encrypted per
+  user), leaving only `@wincred` placeholders in `config.json`; large keys are
+  chunked automatically. Note the config is no longer fully portable while
+  enabled (credentials stay with the Windows user).
 - The local proxy binds to `127.0.0.1` only by default.
 - SSH host keys are not verified by default (a warning is logged); provide a
   `SHA256:` fingerprint to prevent MITM.
@@ -151,9 +188,14 @@ local HTTP proxy for exit IP and latency:
 - [x] Multiple lines: a dedicated HTTP proxy port per line
 - [x] Virtual NIC / global mode (Windows, TCP + DNS); per-line NIC
 - [x] Per-line public exit IP + speed test
-- [ ] Multi-line fallback / racing / load balancing
-- [ ] Full UDP support in global mode
-- [ ] Encrypted credential storage (Windows Credential Manager)
+- [x] Multi-line fallback / racing / load balancing (line groups)
+- [x] Full UDP support in global mode (SOCKS5 upstreams, UDP ASSOCIATE)
+- [x] Encrypted credential storage (Windows Credential Manager, optional)
+
+## Changelog
+
+See [CHANGELOG.md](CHANGELOG.md); downloadable builds are on the
+[Releases](https://github.com/chinadongnet/SockNet/releases) page.
 
 ## License
 

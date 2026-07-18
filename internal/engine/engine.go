@@ -110,6 +110,7 @@ func (e *Engine) Snapshot() core.StatsSnapshot {
 
 // BuildUpstream constructs an Upstream from config without starting the engine.
 // Exposed so the UI can build a throwaway upstream for a "Test upstream" probe.
+// Group configs must have their Members resolved (config.ResolveUpstream) first.
 func BuildUpstream(cfg config.UpstreamConfig) (core.Upstream, error) {
 	switch cfg.Type {
 	case config.UpstreamSOCKS5:
@@ -118,9 +119,33 @@ func BuildUpstream(cfg config.UpstreamConfig) (core.Upstream, error) {
 		return upstream.NewSSH(cfg, 15*time.Second)
 	case config.UpstreamDirect:
 		return upstream.NewDirect(10 * time.Second), nil
+	case config.UpstreamGroup:
+		if len(cfg.Members) == 0 {
+			return nil, errors.New("group upstream has no resolved members (save the config first)")
+		}
+		members := make([]core.Upstream, 0, len(cfg.Members))
+		for _, m := range cfg.Members {
+			if m.Type == config.UpstreamGroup {
+				return nil, errors.New("group members cannot be groups")
+			}
+			mu, err := BuildUpstream(m)
+			if err != nil {
+				return nil, fmt.Errorf("group member %s: %w", m.ID, err)
+			}
+			members = append(members, mu)
+		}
+		return upstream.NewGroup(upstreamLabel(cfg), cfg.Strategy, members)
 	default:
 		return nil, fmt.Errorf("unsupported upstream type %q", cfg.Type)
 	}
+}
+
+// upstreamLabel names a group for logs.
+func upstreamLabel(cfg config.UpstreamConfig) string {
+	if cfg.ID != "" {
+		return cfg.ID
+	}
+	return "group"
 }
 
 // Start validates the instance, builds the upstream, binds the listener, and
@@ -167,7 +192,7 @@ func (e *Engine) Start(inst config.Instance) error {
 	// the local listener so a failure (not elevated, missing wintun.dll) aborts
 	// cleanly without leaving a half-started proxy.
 	if inst.Tun.Enabled {
-		if err := e.tun.Start(up, inst.Tun, []string{inst.Upstream.Host}); err != nil {
+		if err := e.tun.Start(up, inst.Tun, inst.Upstream.BypassHosts()); err != nil {
 			if conn, ok := up.(core.Connector); ok {
 				_ = conn.Close()
 			}

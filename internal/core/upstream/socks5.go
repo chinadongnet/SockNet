@@ -25,6 +25,7 @@ const checkTarget = "www.gstatic.com:80"
 type SOCKS5 struct {
 	name        string
 	addr        string
+	user, pass  string // kept for the UDP ASSOCIATE control handshake
 	dialer      proxy.Dialer
 	ctxDialer   proxy.ContextDialer
 	dialTimeout time.Duration
@@ -47,6 +48,8 @@ func NewSOCKS5(cfg config.UpstreamConfig, dialTimeout time.Duration) (*SOCKS5, e
 	s := &SOCKS5{
 		name:        upstreamName(cfg),
 		addr:        cfg.Addr(),
+		user:        cfg.Username,
+		pass:        cfg.Password,
 		dialer:      d,
 		dialTimeout: dialTimeout,
 	}
@@ -106,4 +109,7 @@ func upstreamName(cfg config.UpstreamConfig) string {
 	return cfg.Addr()
 }
 
-var _ core.Upstream = (*SOCKS5)(nil)
+var (
+	_ core.Upstream     = (*SOCKS5)(nil)
+	_ core.PacketDialer = (*SOCKS5)(nil)
+)

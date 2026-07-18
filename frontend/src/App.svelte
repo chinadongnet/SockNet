@@ -1,16 +1,21 @@
 <script lang="ts">
   import { onMount } from "svelte";
   import InstanceDetail from "./lib/InstanceDetail.svelte";
+  import Settings from "./lib/Settings.svelte";
+  import Dashboard from "./lib/Dashboard.svelte";
+  import Stats from "./lib/Stats.svelte";
   import LogView from "./lib/LogView.svelte";
-  import { getConfig, saveConfig, startAll, stopAll, startInstance, stopInstance, getPlatform } from "./lib/api";
+  import { getConfig, saveConfig, startAll, stopAll, startInstance, stopInstance, getPlatform, exportConfig, importConfig } from "./lib/api";
   import { wireEvents, hydrate, statuses, anyRunning } from "./lib/stores";
   import type { Config, Instance, PlatformInfo } from "./lib/types";
 
   let config: Config = { version: 2, instances: [], logLevel: "info" };
-  let platform: PlatformInfo = { os: "", tunSupported: false, isAdmin: false };
+  let platform: PlatformInfo = { os: "", tunSupported: false, isAdmin: false, vaultSupported: false };
   let selectedId = "";
   let saving = false, saveMsg = "", saveErr = "", busy = false;
   let showLog = false;
+  type View = "dashboard" | "line" | "stats" | "settings";
+  let view: View = "dashboard";
 
   onMount(async () => {
     wireEvents();
@@ -46,13 +51,15 @@
     const id = `instance-${Date.now()}`;
     const inst: Instance = {
       id, name: `线路 ${n}`, enabled: true,
-      upstream: { id, type: "ssh", host: "", port: 22, username: "", password: "", privateKey: "", passphrase: "", hostKey: "" },
+      upstream: { id, type: "ssh", host: "", port: 22, username: "", password: "", privateKey: "", passphrase: "", hostKey: "", credentialId: config.defaultCredentialId ?? "" },
       listen: { host: "127.0.0.1", port, auth: null },
       tun: { enabled: false, name: `SockNet${n}`, address: `10.6.${6 + n}.1`, netmask: "255.255.255.0", dns: "1.1.1.1", mtu: 1500, manualRoute: false },
     };
     config.instances = [...config.instances, inst];
     selectedId = id;
+    view = "line";
   }
+  function openLine(id: string) { selectedId = id; view = "line"; }
 
   function removeInstance(id: string) {
     const idx = config.instances.findIndex((i) => i.id === id);
@@ -61,9 +68,41 @@
     save();
   }
 
+  async function onExport() {
+    saveErr = ""; saveMsg = "";
+    try {
+      const r = await exportConfig();
+      if (r.error) saveErr = r.error;
+      else if (r.exported) { saveMsg = "已导出"; setTimeout(() => (saveMsg = ""), 2200); }
+    } catch (e) { saveErr = String(e); }
+  }
+  async function onImport() {
+    saveErr = ""; saveMsg = "";
+    try {
+      const r = await importConfig();
+      if (r.error) { saveErr = r.error; return; }
+      if (!r.imported) return; // cancelled
+      config = r.config;
+      if (!config.instances.find((i) => i.id === selectedId)) selectedId = config.instances[0]?.id ?? "";
+      saveMsg = `已导入 ${config.instances.length} 条线路，请核对后点「保存」`;
+      setTimeout(() => (saveMsg = ""), 4000);
+    } catch (e) { saveErr = String(e); }
+  }
+
   async function startOne(id: string) { busy = true; try { if (await save()) await startInstance(id); } catch (e) { saveErr = String(e); } finally { busy = false; } }
   async function stopOne(id: string) { busy = true; try { await stopInstance(id); } catch (e) { saveErr = String(e); } finally { busy = false; } }
-  async function startEverything() { busy = true; try { if (await save()) await startAll(); } catch (e) { saveErr = String(e); } finally { busy = false; } }
+  async function startEverything() {
+    busy = true; saveErr = "";
+    try {
+      if (!(await save())) return; // save() already set saveErr on failure
+      if (!config.instances.some((i) => i.enabled)) {
+        saveErr = "没有已启用的线路：请打开线路「高级设置 → 包含在全部启动」，或直接点某条线路的「启动」。";
+        return;
+      }
+      await startAll();
+    } catch (e) { saveErr = String(e); }
+    finally { busy = false; }
+  }
   async function stopEverything() { busy = true; try { await stopAll(); } catch (e) { saveErr = String(e); } finally { busy = false; } }
 </script>
 
@@ -75,7 +114,10 @@
     </div>
     <div class="grow"></div>
     {#if saveMsg}<span class="ok">✓ {saveMsg}</span>{/if}
+    <button class="btn" class:active={view === "settings"} on:click={() => (view = view === "settings" ? "dashboard" : "settings")}>设置</button>
     <button class="btn" class:active={showLog} on:click={() => (showLog = !showLog)}>日志</button>
+    <button class="btn" on:click={onImport} disabled={busy} title="从 JSON 文件导入配置（导入后需点保存生效）">导入</button>
+    <button class="btn" on:click={onExport} disabled={busy} title="把当前配置导出为 JSON 文件（含明文凭据，请妥善保管）">导出</button>
     <button class="btn" on:click={save} disabled={saving}>{saving ? "保存中…" : "保存"}</button>
     {#if $anyRunning}
       <button class="btn btn-danger" on:click={stopEverything} disabled={busy}>全部停止</button>
@@ -88,32 +130,46 @@
 
   <div class="body">
     <aside class="sidebar">
+      <div class="nav">
+        <button class="navbtn" class:active={view === "dashboard"} on:click={() => (view = "dashboard")}>▤ 仪表盘</button>
+        <button class="navbtn" class:active={view === "stats"} on:click={() => (view = "stats")}>▦ 统计</button>
+      </div>
       <div class="side-label">线路</div>
       <div class="list">
         {#each config.instances as inst (inst.id)}
-          <button class="item" class:sel={inst.id === selectedId} on:click={() => (selectedId = inst.id)}>
+          <button class="item" class:sel={inst.id === selectedId && view === "line"} on:click={() => openLine(inst.id)}>
             <span class="led" data-tone={tone(inst.id)}></span>
             <span class="itxt">
               <span class="iname">{inst.name || "未命名"}</span>
-              <span class="imeta mono">:{inst.listen.port}{inst.tun.enabled ? " · NIC" : ""}</span>
+              <span class="imeta mono">:{inst.listen.port}{inst.upstream.type === "group" ? " · 组" : ""}{inst.upstream.credentialId ? " · 账户" : ""}{inst.tun.enabled ? " · NIC" : ""}</span>
             </span>
             {#if !inst.enabled}<span class="off" title="不参与全部启动">⊘</span>{/if}
           </button>
         {/each}
       </div>
       <button class="add" on:click={addInstance}>+ 添加线路</button>
+      <button class="add acct-entry" class:active={view === "settings"} on:click={() => (view = "settings")} title="统一管理可复用的登录凭据">⚙ 认证账户{(config.credentials?.length ?? 0) ? `（${config.credentials?.length}）` : ""}</button>
     </aside>
 
     <section class="main">
-      {#if selected}
+      {#if view === "dashboard"}
+        <Dashboard {config} {platform} on:openLine={(e) => openLine(e.detail)} />
+      {:else if view === "stats"}
+        <Stats {config} />
+      {:else if view === "settings"}
+        <Settings bind:config {platform} />
+      {:else if selected}
         {#key selected.id}
           <InstanceDetail
             bind:instance={config.instances[selectedIndex]}
             status={statusMap[selected.id]}
+            siblings={config.instances}
+            credentials={config.credentials ?? []}
             {platform}
             on:start={(e) => startOne(e.detail)}
             on:stop={(e) => stopOne(e.detail)}
-            on:remove={(e) => removeInstance(e.detail)} />
+            on:remove={(e) => removeInstance(e.detail)}
+            on:manageAccounts={() => (view = "settings")} />
         {/key}
       {:else}
         <div class="empty">
@@ -152,10 +208,16 @@
     width: 232px; flex: none; border-right: 1px solid var(--border);
     display: flex; flex-direction: column; padding: 14px 12px; gap: 4px;
     background: var(--card);
-    overflow-y: auto;
+    overflow: hidden; /* the list scrolls internally; chrome stays put */
   }
-  .side-label { font-size: 10.5px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.06em; color: var(--faint); padding: 2px 8px 8px; }
-  .list { display: flex; flex-direction: column; gap: 3px; flex: 1; }
+  .nav { display: flex; flex-direction: column; gap: 3px; flex: none; margin-bottom: 8px; }
+  .navbtn { display: flex; align-items: center; gap: 8px; width: 100%; background: transparent; border: 1px solid transparent; border-radius: 10px; padding: 9px 11px; cursor: pointer; text-align: left; color: var(--muted); font-size: 13px; font-weight: 600; transition: background 0.12s, color 0.12s; }
+  .navbtn:hover { background: var(--card-2); color: var(--text); }
+  .navbtn.active { background: var(--accent-soft); border-color: var(--accent); color: var(--accent); }
+  .side-label { font-size: 10.5px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.06em; color: var(--faint); padding: 2px 8px 8px; flex: none; }
+  /* Only the list scrolls; reserve the scrollbar gutter so items don't shift
+     horizontally when the scrollbar appears/disappears. */
+  .list { display: flex; flex-direction: column; gap: 3px; flex: 1; min-height: 0; overflow-y: auto; scrollbar-gutter: stable; }
   .item {
     display: flex; align-items: center; gap: 10px; width: 100%;
     background: transparent; border: 1px solid transparent; border-radius: 10px;
@@ -178,8 +240,10 @@
     margin-top: 6px; flex: none; transition: border-color 0.15s, color 0.15s;
   }
   .add:hover { border-color: var(--accent); color: var(--accent); }
+  .acct-entry { margin-top: 4px; }
+  .acct-entry.active { border-color: var(--accent); color: var(--accent); border-style: solid; background: var(--accent-soft); }
 
-  .main { flex: 1; overflow-y: auto; padding: 20px 22px; min-width: 0; }
+  .main { flex: 1; overflow-y: auto; scrollbar-gutter: stable; padding: 20px 22px; min-width: 0; }
   .empty { height: 100%; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 6px; color: var(--muted); }
   .empty-icon { font-size: 44px; margin-bottom: 6px; }
   .empty p { font-size: 13px; margin: 0 0 14px; }

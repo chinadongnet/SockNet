@@ -1,0 +1,84 @@
+{
+  "version": 2,
+  "instances": [
+    {
+      "id": "line-ssh",
+      "name": "示例-SSH（使用认证账户）",
+      "enabled": false,
+      "note": "备注：可记录系统 / 已装服务 / 备用 IP，仅用于展示，不影响连接。此线路通过 credentialId 引用下方 credentials 里的账户。",
+      "upstream": {
+        "id": "line-ssh",
+        "type": "ssh",
+        "host": "server.example.com",
+        "port": 22,
+        "credentialId": "acct-root"
+      },
+      "listen": { "host": "127.0.0.1", "port": 18080, "auth": null },
+      "tun": {
+        "enabled": false,
+        "name": "SockNet1",
+        "address": "10.6.7.1",
+        "netmask": "255.255.255.0",
+        "dns": "1.1.1.1",
+        "mtu": 1500,
+        "manualRoute": false
+      }
+    },
+    {
+      "id": "line-socks5",
+      "name": "示例-SOCKS5",
+      "enabled": false,
+      "upstream": {
+        "id": "line-socks5",
+        "type": "socks5",
+        "host": "127.0.0.1",
+        "port": 1080
+      },
+      "listen": { "host": "127.0.0.1", "port": 18081, "auth": null },
+      "tun": {
+        "enabled": false,
+        "name": "SockNet2",
+        "address": "10.6.8.1",
+        "netmask": "255.255.255.0",
+        "dns": "1.1.1.1",
+        "mtu": 1500,
+        "manualRoute": false
+      }
+    },
+    {
+      "id": "line-group",
+      "name": "示例-线路组（竞速加速）",
+      "enabled": false,
+      "note": "把上面两条线路聚合，strategy 可选 failover / race / roundrobin。",
+      "upstream": {
+        "id": "line-group",
+        "type": "group",
+        "host": "",
+        "port": 1,
+        "strategy": "race",
+        "memberIds": ["line-ssh", "line-socks5"]
+      },
+      "listen": { "host": "127.0.0.1", "port": 18082, "auth": null },
+      "tun": {
+        "enabled": false,
+        "name": "SockNet3",
+        "address": "10.6.9.1",
+        "netmask": "255.255.255.0",
+        "dns": "1.1.1.1",
+        "mtu": 1500,
+        "manualRoute": false
+      }
+    }
+  ],
+  "credentials": [
+    {
+      "id": "acct-root",
+      "name": "root（示例）",
+      "username": "root",
+      "privateKey": "-----BEGIN OPENSSH PRIVATE KEY-----\\n...\\n-----END OPENSSH PRIVATE KEY-----"
+    }
+  ],
+  "defaultCredentialId": "acct-root",
+  "logLevel": "info",
+  "encryptCredentials": false
+}

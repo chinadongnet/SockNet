@@ -13,7 +13,7 @@ export interface ListenConfig {
 
 export interface UpstreamConfig {
   id: string;
-  type: string; // "socks5" | "ssh"
+  type: string; // "socks5" | "ssh" | "group"
   host: string;
   port: number;
   username?: string;
@@ -21,6 +21,21 @@ export interface UpstreamConfig {
   privateKey?: string;
   passphrase?: string;
   hostKey?: string;
+  // credentialId: reference a reusable auth account instead of inline credentials
+  credentialId?: string;
+  // group-specific: aggregate other lines for failover / racing / balancing
+  strategy?: string; // "failover" | "race" | "roundrobin"
+  memberIds?: string[];
+}
+
+// Credential is a reusable auth account (username + password and/or private key).
+export interface Credential {
+  id: string;
+  name: string;
+  username?: string;
+  password?: string;
+  privateKey?: string;
+  passphrase?: string;
 }
 
 export interface TunConfig {
@@ -37,6 +52,7 @@ export interface Instance {
   id: string;
   name: string;
   enabled: boolean;
+  note?: string;
   upstream: UpstreamConfig;
   listen: ListenConfig;
   tun: TunConfig;
@@ -46,6 +62,10 @@ export interface Config {
   version: number;
   instances: Instance[];
   logLevel: string;
+  credentials?: Credential[];
+  defaultCredentialId?: string;
+  encryptCredentials?: boolean;
+  vaultNamespace?: string;
 }
 
 export interface StatsSnapshot {
@@ -75,6 +95,7 @@ export interface PlatformInfo {
   os: string;
   tunSupported: boolean;
   isAdmin: boolean;
+  vaultSupported: boolean;
 }
 
 export interface TestResult {
@@ -92,6 +113,19 @@ export interface SpeedResult {
   downloadMbps: number;
   latencyMs: number;
   bytes: number;
+  error?: string;
+}
+
+export interface ExportResult {
+  exported: boolean;
+  path?: string;
+  error?: string;
+}
+
+export interface ImportResult {
+  imported: boolean;
+  path?: string;
+  config: Config;
   error?: string;
 }
 

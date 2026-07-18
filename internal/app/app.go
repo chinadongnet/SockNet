@@ -114,7 +114,21 @@ func (a *App) GetInstances() []engine.InstanceStatus {
 }
 
 // TestUpstream probes an upstream config without affecting running instances.
+// Configs that reference an auth account, or group members that reference lines
+// by ID, are resolved against the saved config — so those must be saved before
+// they can be tested (the secret lives in the account / referenced line, not in
+// the config the UI passes here).
 func (a *App) TestUpstream(u config.UpstreamConfig) TestResult {
+	needsResolve := u.CredentialID != "" || (u.Type == config.UpstreamGroup && len(u.Members) == 0)
+	if needsResolve {
+		cfg, err := a.store.Load()
+		if err != nil {
+			return TestResult{OK: false, Error: err.Error()}
+		}
+		if u, err = cfg.ResolveUpstream(u); err != nil {
+			return TestResult{OK: false, Error: err.Error()}
+		}
+	}
 	if err := u.Validate(); err != nil {
 		return TestResult{OK: false, Error: err.Error()}
 	}
@@ -142,9 +156,10 @@ func (a *App) GetRecentLogs(n int) []core.LogEntry {
 // GetPlatform reports OS + TUN capability so the UI can gate the virtual-NIC UI.
 func (a *App) GetPlatform() PlatformInfo {
 	return PlatformInfo{
-		OS:           runtime.GOOS,
-		TunSupported: tunstack.Supported(),
-		IsAdmin:      tunstack.IsAdmin(),
+		OS:             runtime.GOOS,
+		TunSupported:   tunstack.Supported(),
+		IsAdmin:        tunstack.IsAdmin(),
+		VaultSupported: config.VaultSupported(),
 	}
 }
 
@@ -218,7 +233,8 @@ func (a *App) RunSpeedTest(id string) SpeedResult {
 	return SpeedResult{DownloadMbps: mbps, LatencyMs: latencyMs, Bytes: n}
 }
 
-// instanceByID loads the saved config and returns the instance with the given ID.
+// instanceByID loads the saved config and returns the instance with the given
+// ID, with any group member references resolved.
 func (a *App) instanceByID(id string) (config.Instance, error) {
 	cfg, err := a.store.Load()
 	if err != nil {
@@ -226,7 +242,7 @@ func (a *App) instanceByID(id string) (config.Instance, error) {
 	}
 	for _, inst := range cfg.Instances {
 		if inst.ID == id {
-			return inst, nil
+			return cfg.ResolveInstance(inst)
 		}
 	}
 	return config.Instance{}, fmt.Errorf("instance %q not found", id)

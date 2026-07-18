@@ -117,7 +117,13 @@ func (s *Supervisor) StartAll(cfg config.Config) error {
 		if !inst.Enabled {
 			continue
 		}
-		if err := s.StartInstance(inst); err != nil {
+		// Fill in group member references so the engine can build the upstream.
+		resolved, err := cfg.ResolveInstance(inst)
+		if err != nil {
+			errs = append(errs, fmt.Sprintf("%s: %v", displayName(inst), err))
+			continue
+		}
+		if err := s.StartInstance(resolved); err != nil {
 			errs = append(errs, fmt.Sprintf("%s: %v", displayName(inst), err))
 		}
 	}

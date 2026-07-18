@@ -25,9 +25,10 @@ import (
 )
 
 // upstreamProxy adapts a core.Upstream to the tun2socks proxy.Proxy interface.
-// TCP flows dial straight through the upstream. UDP is not supported by our
-// TCP-only upstreams, except DNS (port 53), which is tunneled as DNS-over-TCP so
-// name resolution keeps working in global mode.
+// TCP flows dial straight through the upstream. UDP flows go through the
+// upstream too when it supports packets (core.PacketDialer — SOCKS5 via UDP
+// ASSOCIATE); otherwise only DNS (port 53) works, tunneled as DNS-over-TCP so
+// name resolution keeps working behind TCP-only upstreams like SSH.
 type upstreamProxy struct {
 	up core.Upstream
 }
@@ -43,10 +44,22 @@ func (p *upstreamProxy) DialContext(ctx context.Context, m *M.Metadata) (net.Con
 	return p.up.DialContext(ctx, "tcp", m.DestinationAddress())
 }
 
-// DialUDP handles a UDP flow. Only DNS (destination port 53) is supported, via
-// DNS-over-TCP through the upstream; other UDP is refused (QUIC/HTTP3 falls back
-// to TCP).
+// DialUDP handles a UDP flow. Upstreams that support packets (core.PacketDialer)
+// carry all UDP; otherwise only DNS (destination port 53) works, via DNS-over-TCP
+// through the upstream, and other UDP is refused (QUIC/HTTP3 falls back to TCP).
 func (p *upstreamProxy) DialUDP(m *M.Metadata) (net.PacketConn, error) {
+	if pd, ok := p.up.(core.PacketDialer); ok {
+		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+		defer cancel()
+		pc, err := pd.ListenPacket(ctx, "udp", m.DestinationAddress())
+		if err == nil {
+			return pc, nil
+		}
+		if m.DstPort != 53 {
+			return nil, err
+		}
+		// DNS still has the DNS-over-TCP fallback below.
+	}
 	if m.DstPort != 53 {
 		return nil, errors.New("udp is not supported by this upstream (only DNS)")
 	}

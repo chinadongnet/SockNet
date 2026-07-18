@@ -8,5 +8,12 @@
   "frontend:dev:serverUrl": "auto",
   "author": {
     "name": "chinadong"
+  },
+  "info": {
+    "companyName": "chinadong",
+    "productName": "SockNet",
+    "productVersion": "0.2.0",
+    "copyright": "Copyright © 2026 chinadong",
+    "comments": "多线路 SSH/SOCKS5 → HTTP 代理 + 虚拟网卡"
   }
 }
