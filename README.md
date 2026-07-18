@@ -1,0 +1,114 @@
+[English](README.en.md) | 中文
+
+# SockNet
+
+[![CI](https://github.com/chinadongnet/SockNet/actions/workflows/ci.yml/badge.svg)](https://github.com/chinadongnet/SockNet/actions/workflows/ci.yml)
+
+一个带图形界面的**多线路网络协议转换应用**。每条线路 = 一个上游（SSH 隧道 / SOCKS5）+ 一个独立的本机 **HTTP 代理**端口 + 一块可选的独立**虚拟网卡**（全局代理）。可整体「全部启动」，也可单条启停；每条线路连上后显示其**公网出口 IP** 并可**测速**。
+
+> Go 网络核心 + Wails v2（Svelte + TypeScript）桌面前端。Windows 优先，架构跨平台。
+
+---
+
+## 功能
+
+- **多线路并行**：配置多个 SSH / SOCKS5 上游，每个映射到不同的本地 HTTP 代理端口；端口、虚拟网卡名/IP 互不冲突（保存时校验）。
+- **上游两种**：
+  - **SSH 隧道**：提供服务器 IP、账户、以及**密码或私钥（证书）**，通过 SSH 连接直接转发（等价 `ssh -D` 动态转发），服务器无需另装 SOCKS5。可选主机指纹 `SHA256` 校验防中间人。私钥支持 PEM 内容或本地文件路径，可带 passphrase。
+  - **SOCKS5**：连接已有 SOCKS5 代理，可选用户名/密码（RFC 1929）。
+- **本地 HTTP 代理**：HTTPS **CONNECT** 隧道 + 普通 **HTTP** 转发；可选本地代理认证。
+- **虚拟网卡 / 全局模式（Windows）**：为线路创建一块 TUN 虚拟网卡（Wintun + gVisor 用户态协议栈），把本机流量路由进去经上游转发，无需给每个程序单独设代理。每条线路有**独立的协议栈与 dialer**，多网卡可同时指向不同上游。路由接管可自动或手动。
+- **公网出口 IP 显示 + 测速**（下行 Mbps / 延迟），每线路独立。
+- 实时状态 / 流量 / 连接数 / 运行时长 / 日志。
+- **便携配置**：`config.json` 存放在 exe 同级目录，随程序移动。
+
+## 界面
+
+主从式布局：左侧线路列表（状态一览），右侧选中线路的配置与实时状态，日志为可收起的抽屉。常用项直接可见，其余收进「高级设置」。
+
+## 架构
+
+核心引擎是纯 Go、无 UI 依赖、可独立测试。只有 `main.go` 和 `internal/app` 感知 Wails。
+
+```
+internal/
+  core/            接口契约：Dialer / Upstream / PacketDialer / Connector / Events / State
+    httpproxy/     本机 HTTP 代理（CONNECT 隧道 + 转发 + 认证）
+    upstream/      SSH / SOCKS5 / Direct 上游实现
+    stats/         原子计数 + 活动连接注册表（优雅停用）
+    tunstack/      虚拟网卡：Wintun 设备 + gVisor 协议栈 + 路由配置（Windows）
+  engine/          单线路生命周期（Engine）+ 多线路管理（Supervisor）
+  config/          配置结构 / 校验 / 便携持久化 / v1→v2 迁移
+  logging/         有界日志环形缓冲 + 按线路前缀
+app/               Wails 绑定层 + 事件适配器（唯一的 Wails 依赖处）
+frontend/          Svelte + TypeScript 界面
+cmd/mocksocks5/    测试用本地 SOCKS5 服务
+```
+
+关键抽象 `core.Upstream` 只是一个具名、可探活的 `Dialer`；HTTP 代理与虚拟网卡的所有出站拨号都走它，因此各类上游（SSH / SOCKS5）与全局模式共用同一条路径。SSH 隧道通过 `direct-tcpip` 通道拨号，对代理层完全透明；会话型上游实现 `Connector`，启动时即建连并校验认证。
+
+## 构建与运行
+
+前置：**Go 1.25+**、**Node 20+**、[Wails CLI](https://wails.io/)、Windows 自带 WebView2。
+
+```powershell
+go install github.com/wailsapp/wails/v2/cmd/wails@v2.6.0
+
+wails dev            # 开发（热重载）
+wails build          # 产出 build/bin/SockNet.exe
+go test ./...        # 核心引擎测试（无需外部依赖）
+```
+
+> 依赖锁定：`tun2socks/v2 v2.6.0` + 兼容版 gVisor，配合 Go 1.25。构建时设 `GOTOOLCHAIN=local` 避免自动下载新工具链。
+
+## 使用
+
+1. 打开 `SockNet.exe` → 左侧「+ 添加线路」。
+2. 选上游类型（SSH / SOCKS5），填服务器地址；SSH 填账户 + 密码或「证书（私钥）」。点「测试上游」验证。
+3. 设本地代理端口（默认 18080，多线路自动递增）。虚拟网卡默认关闭，需要全局代理再开启。
+4. 点该线路「启动」或顶部「全部启动」→ 把浏览器/程序的 HTTP 代理指向 `http://127.0.0.1:<端口>`。
+5. 连上后查看**公网出口 IP** 并「测速」。
+
+### 虚拟网卡 / 全局模式（Windows）
+
+**前置条件（缺一不可）：**
+1. **以管理员身份运行** `SockNet.exe`（创建网卡 + 改路由）。
+2. exe 同级目录放 **`wintun.dll`**（amd64）——见 [`third_party/wintun/README.md`](third_party/wintun/README.md)。
+
+- **自动接管路由**（默认）：分配网卡 IP/DNS，加旁路路由排除上游服务器（防回环），再用 `0.0.0.0/1`+`128.0.0.0/1` 把默认路由指向网卡；停止即恢复。
+- **手动模式**：只建网卡与协议栈，**不执行任何 netsh / PowerShell / route**，把要执行的命令显示在「路由步骤」里由你手动执行。
+- **DNS** 经上游以 DNS-over-TCP 解析。**TCP 全量**代理；**UDP 暂不支持**（DNS 除外），QUIC/HTTP3 回退 TCP。
+
+## 配置文件
+
+`config.json` 位于 **exe 同级目录**（便携）。结构为 `{ version, instances[], logLevel }`，每个 instance 含 `upstream / listen / tun`。**该文件可能含 SSH 私钥/密码，已在 `.gitignore` 中排除，切勿提交或分享。**
+
+## 测试脚本
+
+`test-proxies.ps1`（置于 exe 同级目录）读取 `config.json`，逐条通过本地 HTTP 代理测试出口公网 IP 与延迟：
+
+```powershell
+.\test-proxies.ps1          # 出口 IP + 延迟
+.\test-proxies.ps1 -Speed   # 额外测下行 Mbps
+```
+
+## 安全说明
+
+- 配置（含密码/私钥）以明文 JSON 存于 exe 目录，与 clash/v2ray 等同类工具一致；请妥善保管，勿提交到版本库（已默认忽略）。后续可用 Windows 凭据管理器加固。
+- 本地代理默认仅监听 `127.0.0.1`。
+- SSH 主机指纹默认不校验（会告警）；填入 `SHA256:` 指纹可防中间人。
+
+## 路线图
+
+- [x] SSH / SOCKS5 → 本机 HTTP 代理（CONNECT + 转发 + 认证）
+- [x] SSH 密码 / 私钥（证书）认证、主机指纹校验
+- [x] 多线路：每线路独立 HTTP 代理端口
+- [x] 虚拟网卡 / 全局模式（Windows，TCP + DNS）；每线路独立网卡
+- [x] 公网出口 IP 显示 + 测速
+- [ ] 多线路 fallback / 竞速 / 负载均衡（加速）
+- [ ] 全局模式 UDP 全量支持
+- [ ] 凭据加密存储（Windows 凭据管理器）
+
+## 许可
+
+[MIT](LICENSE)
