@@ -1,0 +1,187 @@
+package config
+
+import (
+	"os"
+	"path/filepath"
+	"testing"
+)
+
+func writeFile(path, content string) error {
+	return os.WriteFile(path, []byte(content), 0o644)
+}
+
+func validInstance() Instance {
+	inst := DefaultInstance(0)
+	inst.Upstream = UpstreamConfig{
+		ID: "u1", Type: "socks5", Host: "127.0.0.1", Port: 1080,
+		Username: "u", Password: "p",
+	}
+	return inst
+}
+
+func validCfg() Config {
+	return Config{Version: CurrentVersion, Instances: []Instance{validInstance()}, LogLevel: "info"}
+}
+
+func TestValidate_OK(t *testing.T) {
+	if err := validCfg().Validate(); err != nil {
+		t.Fatalf("expected valid, got %v", err)
+	}
+}
+
+func TestValidate_InstanceErrors(t *testing.T) {
+	cases := []struct {
+		name   string
+		mutate func(*Instance)
+	}{
+		{"bad listen port", func(i *Instance) { i.Listen.Port = 0 }},
+		{"port too high", func(i *Instance) { i.Listen.Port = 70000 }},
+		{"empty listen host", func(i *Instance) { i.Listen.Host = "" }},
+		{"non-ip listen host", func(i *Instance) { i.Listen.Host = "localhost" }},
+		{"bad upstream type", func(i *Instance) { i.Upstream.Type = "http" }},
+		{"empty upstream host", func(i *Instance) { i.Upstream.Host = "" }},
+		{"bad upstream port", func(i *Instance) { i.Upstream.Port = -1 }},
+		{"half auth", func(i *Instance) { i.Upstream.Password = "" }},
+		{"local auth no user", func(i *Instance) { i.Listen.Auth = &BasicAuth{Password: "x"} }},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c := validCfg()
+			tc.mutate(&c.Instances[0])
+			if err := c.Validate(); err == nil {
+				t.Fatalf("expected error for %s, got nil", tc.name)
+			}
+		})
+	}
+}
+
+func TestValidate_NoInstances(t *testing.T) {
+	c := Config{Version: CurrentVersion}
+	if err := c.Validate(); err == nil {
+		t.Fatal("expected error for zero instances")
+	}
+}
+
+func TestValidate_DuplicatePort(t *testing.T) {
+	c := validCfg()
+	second := validInstance()
+	second.ID = "u2"
+	second.Listen.Port = c.Instances[0].Listen.Port // same port
+	c.Instances = append(c.Instances, second)
+	if err := c.Validate(); err == nil {
+		t.Fatal("expected error for duplicate local port")
+	}
+}
+
+func TestValidate_DuplicateTunName(t *testing.T) {
+	c := validCfg()
+	c.Instances[0].Tun.Enabled = true
+	c.Instances[0].Tun.Name = "SockNet"
+	second := validInstance()
+	second.ID = "u2"
+	second.Listen.Port = 19090
+	second.Tun.Enabled = true
+	second.Tun.Name = "SockNet" // duplicate
+	second.Tun.Address = "10.9.9.1"
+	c.Instances = append(c.Instances, second)
+	if err := c.Validate(); err == nil {
+		t.Fatal("expected error for duplicate virtual NIC name")
+	}
+}
+
+func TestValidate_SSH_OK(t *testing.T) {
+	for _, u := range []UpstreamConfig{
+		{ID: "s1", Type: "ssh", Host: "h", Port: 22, Username: "root", Password: "pw"},
+		{ID: "s2", Type: "ssh", Host: "h", Port: 22, Username: "root", PrivateKey: "KEY"},
+	} {
+		if err := u.Validate(); err != nil {
+			t.Fatalf("ssh upstream expected valid, got %v", err)
+		}
+	}
+}
+
+func TestValidate_SSH_Errors(t *testing.T) {
+	base := UpstreamConfig{Type: "ssh", Host: "h", Port: 22, Username: "root", Password: "pw"}
+	cases := []struct {
+		name   string
+		mutate func(*UpstreamConfig)
+	}{
+		{"no username", func(u *UpstreamConfig) { u.Username = "" }},
+		{"no auth", func(u *UpstreamConfig) { u.Password = ""; u.PrivateKey = "" }},
+		{"bad port", func(u *UpstreamConfig) { u.Port = 0 }},
+		{"empty host", func(u *UpstreamConfig) { u.Host = "" }},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			u := base
+			tc.mutate(&u)
+			if err := u.Validate(); err == nil {
+				t.Fatalf("expected error for %s", tc.name)
+			}
+		})
+	}
+}
+
+func TestStore_LoadMissingReturnsDefault(t *testing.T) {
+	s := NewStoreAt(filepath.Join(t.TempDir(), "does-not-exist.json"))
+	cfg, err := s.Load()
+	if err != nil {
+		t.Fatalf("load missing: %v", err)
+	}
+	if len(cfg.Instances) != 1 || cfg.Instances[0].Listen.Port != DefaultListenPort {
+		t.Fatalf("expected one default instance, got %+v", cfg.Instances)
+	}
+}
+
+func TestStore_SaveThenLoad(t *testing.T) {
+	s := NewStoreAt(filepath.Join(t.TempDir(), "sub", "config.json"))
+	want := validCfg()
+	want.Instances[0].Listen.Port = 12345
+	want.Instances[0].Listen.Auth = &BasicAuth{Username: "local", Password: "secret"}
+
+	if err := s.Save(want); err != nil {
+		t.Fatalf("save: %v", err)
+	}
+	got, err := s.Load()
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	if got.Instances[0].Listen.Port != 12345 {
+		t.Errorf("port: got %d want 12345", got.Instances[0].Listen.Port)
+	}
+	if got.Instances[0].Listen.Auth == nil || got.Instances[0].Listen.Auth.Username != "local" {
+		t.Errorf("auth not round-tripped: %+v", got.Instances[0].Listen.Auth)
+	}
+	if got.Instances[0].Upstream.Host != "127.0.0.1" {
+		t.Errorf("upstream not round-tripped: %+v", got.Instances[0].Upstream)
+	}
+}
+
+func TestStore_MigrateV1(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.json")
+	legacy := `{"version":1,"listen":{"host":"127.0.0.1","port":18080},` +
+		`"upstreams":[{"id":"u","type":"ssh","host":"srv","port":22,"username":"root","password":"pw"}],` +
+		`"logLevel":"info"}`
+	if err := writeFile(path, legacy); err != nil {
+		t.Fatal(err)
+	}
+	s := NewStoreAt(path)
+	cfg, err := s.Load()
+	if err != nil {
+		t.Fatalf("load v1: %v", err)
+	}
+	if len(cfg.Instances) != 1 {
+		t.Fatalf("expected 1 migrated instance, got %d", len(cfg.Instances))
+	}
+	if cfg.Instances[0].Upstream.Host != "srv" || cfg.Instances[0].Upstream.Type != "ssh" {
+		t.Errorf("v1 upstream not migrated: %+v", cfg.Instances[0].Upstream)
+	}
+}
+
+func TestStore_SaveInvalidRejected(t *testing.T) {
+	s := NewStoreAt(filepath.Join(t.TempDir(), "config.json"))
+	bad := Config{Version: CurrentVersion, Instances: []Instance{DefaultInstance(0)}} // no upstream -> invalid
+	if err := s.Save(bad); err == nil {
+		t.Fatal("expected save of invalid config to fail")
+	}
+}

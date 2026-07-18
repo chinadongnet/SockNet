@@ -1,0 +1,109 @@
+// Package upstream provides Upstream implementations that the proxy engine dials
+// through. Phase 1 ships a SOCKS5 upstream and a direct (no-proxy) upstream.
+package upstream
+
+import (
+	"context"
+	"fmt"
+	"net"
+	"time"
+
+	"golang.org/x/net/proxy"
+
+	"github.com/chinadong/socknet/internal/config"
+	"github.com/chinadong/socknet/internal/core"
+)
+
+// checkTarget is the address dialed by Check to prove the upstream can reach the
+// wider internet. It is a well-known, highly available host on plain HTTP port.
+const checkTarget = "www.gstatic.com:80"
+
+// SOCKS5 dials outbound connections through an upstream SOCKS5 proxy, optionally
+// authenticating with username/password (RFC 1929). Domain names in the target
+// address are forwarded to the SOCKS5 server unresolved, so DNS happens on the
+// upstream side.
+type SOCKS5 struct {
+	name        string
+	addr        string
+	dialer      proxy.Dialer
+	ctxDialer   proxy.ContextDialer
+	dialTimeout time.Duration
+}
+
+// NewSOCKS5 builds a SOCKS5 upstream from an UpstreamConfig.
+func NewSOCKS5(cfg config.UpstreamConfig, dialTimeout time.Duration) (*SOCKS5, error) {
+	if dialTimeout <= 0 {
+		dialTimeout = 10 * time.Second
+	}
+	var auth *proxy.Auth
+	if cfg.Username != "" || cfg.Password != "" {
+		auth = &proxy.Auth{User: cfg.Username, Password: cfg.Password}
+	}
+	fwd := &net.Dialer{Timeout: dialTimeout}
+	d, err := proxy.SOCKS5("tcp", cfg.Addr(), auth, fwd)
+	if err != nil {
+		return nil, fmt.Errorf("build socks5 dialer: %w", err)
+	}
+	s := &SOCKS5{
+		name:        upstreamName(cfg),
+		addr:        cfg.Addr(),
+		dialer:      d,
+		dialTimeout: dialTimeout,
+	}
+	// x/net's SOCKS5 dialer implements ContextDialer; keep it for cancellation.
+	if cd, ok := d.(proxy.ContextDialer); ok {
+		s.ctxDialer = cd
+	}
+	return s, nil
+}
+
+// DialContext dials address (which may be a domain name) through the upstream.
+func (s *SOCKS5) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
+	if s.ctxDialer != nil {
+		return s.ctxDialer.DialContext(ctx, network, address)
+	}
+	// Fallback: honor context cancellation around a blocking dial.
+	type result struct {
+		c   net.Conn
+		err error
+	}
+	ch := make(chan result, 1)
+	go func() {
+		c, err := s.dialer.Dial(network, address)
+		ch <- result{c, err}
+	}()
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case r := <-ch:
+		return r.c, r.err
+	}
+}
+
+func (s *SOCKS5) Name() string { return s.name }
+func (s *SOCKS5) Type() string { return "socks5" }
+
+// Check verifies the upstream is reachable and (if configured) that credentials
+// are accepted, by establishing a SOCKS5 tunnel to a well-known target.
+func (s *SOCKS5) Check(ctx context.Context) error {
+	if _, ok := ctx.Deadline(); !ok {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, s.dialTimeout)
+		defer cancel()
+	}
+	conn, err := s.DialContext(ctx, "tcp", checkTarget)
+	if err != nil {
+		return fmt.Errorf("socks5 %s: %w", s.addr, err)
+	}
+	_ = conn.Close()
+	return nil
+}
+
+func upstreamName(cfg config.UpstreamConfig) string {
+	if cfg.ID != "" {
+		return cfg.ID
+	}
+	return cfg.Addr()
+}
+
+var _ core.Upstream = (*SOCKS5)(nil)

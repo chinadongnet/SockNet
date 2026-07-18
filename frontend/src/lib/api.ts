@@ -1,0 +1,51 @@
+// Single integration point with the Wails-generated bindings. The bindings under
+// ../../wailsjs are produced by `wails dev` / `wails build`.
+import * as App from "../../wailsjs/go/app/App";
+import { EventsOn } from "../../wailsjs/runtime/runtime";
+import type {
+  Config, InstanceStatus, TestResult, UpstreamConfig, LogEntry,
+  PlatformInfo, IPResult, SpeedResult,
+} from "./types";
+
+export function getConfig(): Promise<Config> {
+  return App.GetConfig() as Promise<Config>;
+}
+export function saveConfig(cfg: Config): Promise<void> {
+  return App.SaveConfig(cfg as any) as Promise<void>;
+}
+export function startAll(): Promise<void> {
+  return App.StartAll() as Promise<void>;
+}
+export function stopAll(): Promise<void> {
+  return App.StopAll() as Promise<void>;
+}
+export function startInstance(id: string): Promise<void> {
+  return App.StartInstance(id) as Promise<void>;
+}
+export function stopInstance(id: string): Promise<void> {
+  return App.StopInstance(id) as Promise<void>;
+}
+export function getInstances(): Promise<InstanceStatus[]> {
+  return App.GetInstances() as Promise<InstanceStatus[]>;
+}
+export function testUpstream(u: UpstreamConfig): Promise<TestResult> {
+  return App.TestUpstream(u as any) as Promise<TestResult>;
+}
+export function getRecentLogs(n: number): Promise<LogEntry[]> {
+  return App.GetRecentLogs(n) as Promise<LogEntry[]>;
+}
+export function getPlatform(): Promise<PlatformInfo> {
+  return App.GetPlatform() as Promise<PlatformInfo>;
+}
+export function getTunRoutePlan(id: string): Promise<string[]> {
+  return App.GetTunRoutePlan(id) as Promise<string[]>;
+}
+export function getPublicIP(id: string): Promise<IPResult> {
+  return App.GetPublicIP(id) as Promise<IPResult>;
+}
+export function runSpeedTest(id: string): Promise<SpeedResult> {
+  return App.RunSpeedTest(id) as Promise<SpeedResult>;
+}
+export function onEvent<T>(name: string, cb: (data: T) => void): void {
+  EventsOn(name, cb as (...args: any[]) => void);
+}
