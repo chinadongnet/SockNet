@@ -47,6 +47,10 @@ lines individually; once a line is up it shows its **public exit IP** and can be
   netstack and dialer, so multiple NICs can point at different upstreams
   simultaneously. Route takeover can be automatic or manual.
 - **Public exit IP display + speed test** (download Mbps / latency), per line.
+- **Dashboard** — config overview, per-line network status and exit IP, plus the
+  **copyable local proxy addresses** (copy button, or select + Ctrl+C).
+- **Statistics** — live aggregates over running lines: total-traffic KPIs,
+  per-line traffic share, upstream-type distribution, and a per-line breakdown.
 - Live state / traffic / connection count / uptime / logs.
 - **Config export / import** — export all lines to a JSON backup in one click, or
   import from a file (imported lines load into the editor for review/completion

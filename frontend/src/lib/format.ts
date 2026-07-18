@@ -10,6 +10,12 @@ export function bytes(n: number): string {
   return `${v.toFixed(v < 10 ? 2 : 1)} ${units[i]}`;
 }
 
+// rate formats a per-second byte throughput, e.g. "1.2 MB/s".
+export function rate(bytesPerSec: number): string {
+  if (!Number.isFinite(bytesPerSec) || bytesPerSec <= 0) return "0 B/s";
+  return `${bytes(bytesPerSec)}/s`;
+}
+
 export function uptime(sinceISO: string): string {
   if (!sinceISO) return "—";
   const start = new Date(sinceISO).getTime();

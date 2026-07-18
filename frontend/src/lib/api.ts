@@ -1,7 +1,7 @@
 // Single integration point with the Wails-generated bindings. The bindings under
 // ../../wailsjs are produced by `wails dev` / `wails build`.
 import * as App from "../../wailsjs/go/app/App";
-import { EventsOn } from "../../wailsjs/runtime/runtime";
+import { EventsOn, ClipboardSetText } from "../../wailsjs/runtime/runtime";
 import type {
   Config, InstanceStatus, TestResult, UpstreamConfig, LogEntry,
   PlatformInfo, IPResult, SpeedResult, ExportResult, ImportResult,
@@ -54,4 +54,17 @@ export function importConfig(): Promise<ImportResult> {
 }
 export function onEvent<T>(name: string, cb: (data: T) => void): void {
   EventsOn(name, cb as (...args: any[]) => void);
+}
+// copyText copies via the Wails clipboard, falling back to the browser API.
+export async function copyText(text: string): Promise<boolean> {
+  try {
+    const ok = await ClipboardSetText(text);
+    if (ok) return true;
+  } catch (_) { /* fall through */ }
+  try {
+    await navigator.clipboard.writeText(text);
+    return true;
+  } catch (_) {
+    return false;
+  }
 }
