@@ -133,6 +133,7 @@ func TestEncryptCredentials_SealsAccountSecrets(t *testing.T) {
 
 	c := credCfg()
 	c.EncryptCredentials = true
+	c.VaultNamespace = "ns"
 	c.Credentials[0].Password = "acctpw"
 	if err := s.Save(c); err != nil {
 		t.Fatalf("save: %v", err)
@@ -141,7 +142,7 @@ func TestEncryptCredentials_SealsAccountSecrets(t *testing.T) {
 	if strings.Contains(string(raw), "acctpw") || strings.Contains(string(raw), "KEYDATA") {
 		t.Fatalf("account secret leaked to disk: %s", raw)
 	}
-	if d, _ := v.Get("cred/acct-root/privateKey"); string(d) != "KEYDATA" {
+	if d, _ := v.Get("ns/cred/acct-root/privateKey"); string(d) != "KEYDATA" {
 		t.Fatalf("account key not in vault: %q", d)
 	}
 	// Caller's config keeps plaintext.
@@ -165,11 +166,12 @@ func TestEncryptCredentials_DeletedAccountPruned(t *testing.T) {
 
 	c := credCfg()
 	c.EncryptCredentials = true
+	c.VaultNamespace = "ns"
 	c.Credentials[0].Password = "pw"
 	if err := s.Save(c); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := v.Get("cred/acct-root/privateKey"); err != nil {
+	if _, err := v.Get("ns/cred/acct-root/privateKey"); err != nil {
 		t.Fatalf("account expected in vault: %v", err)
 	}
 	// Remove the account (and the line's reference) then save again.
@@ -180,7 +182,7 @@ func TestEncryptCredentials_DeletedAccountPruned(t *testing.T) {
 	if err := s.Save(c); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := v.Get("cred/acct-root/privateKey"); err == nil {
+	if _, err := v.Get("ns/cred/acct-root/privateKey"); err == nil {
 		t.Fatal("expected account secret pruned after deletion")
 	}
 }

@@ -65,6 +65,7 @@ export interface Config {
   credentials?: Credential[];
   defaultCredentialId?: string;
   encryptCredentials?: boolean;
+  vaultNamespace?: string;
 }
 
 export interface StatsSnapshot {

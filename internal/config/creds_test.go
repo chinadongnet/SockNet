@@ -49,6 +49,7 @@ func TestEncryptCredentials_SealAndUnseal(t *testing.T) {
 	s, v := encryptedStore(t)
 	cfg := validCfg()
 	cfg.EncryptCredentials = true
+	cfg.VaultNamespace = "ns"
 	cfg.Instances[0].Upstream.Password = "topsecret"
 	cfg.Instances[0].Listen.Auth = &BasicAuth{Username: "local", Password: "localsecret"}
 
@@ -77,8 +78,8 @@ func TestEncryptCredentials_SealAndUnseal(t *testing.T) {
 		t.Fatalf("on-disk password = %q, want placeholder", got)
 	}
 
-	// Vault holds the real values.
-	if d, _ := v.Get(cfg.Instances[0].ID + "/upstream.password"); string(d) != "topsecret" {
+	// Vault holds the real values, under this config's namespace.
+	if d, _ := v.Get("ns/" + cfg.Instances[0].ID + "/upstream.password"); string(d) != "topsecret" {
 		t.Fatalf("vault value = %q", d)
 	}
 
@@ -99,6 +100,7 @@ func TestEncryptCredentials_RoundTripResaveKeepsVault(t *testing.T) {
 	s, v := encryptedStore(t)
 	cfg := validCfg()
 	cfg.EncryptCredentials = true
+	cfg.VaultNamespace = "ns"
 	cfg.Instances[0].Upstream.Password = "pw1"
 	if err := s.Save(cfg); err != nil {
 		t.Fatal(err)
@@ -113,7 +115,7 @@ func TestEncryptCredentials_RoundTripResaveKeepsVault(t *testing.T) {
 	if err := s.Save(onDisk); err != nil {
 		t.Fatalf("resave with placeholders: %v", err)
 	}
-	if d, _ := v.Get(cfg.Instances[0].ID + "/upstream.password"); string(d) != "pw1" {
+	if d, _ := v.Get("ns/" + cfg.Instances[0].ID + "/upstream.password"); string(d) != "pw1" {
 		t.Fatalf("vault entry lost on resave: %q", d)
 	}
 }
@@ -122,6 +124,7 @@ func TestEncryptCredentials_DeletedInstancePruned(t *testing.T) {
 	s, v := encryptedStore(t)
 	cfg := validCfg()
 	cfg.EncryptCredentials = true
+	cfg.VaultNamespace = "ns"
 	second := validInstance()
 	second.ID = "u2"
 	second.Listen.Port = 19191
@@ -130,7 +133,7 @@ func TestEncryptCredentials_DeletedInstancePruned(t *testing.T) {
 	if err := s.Save(cfg); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := v.Get("u2/upstream.password"); err != nil {
+	if _, err := v.Get("ns/u2/upstream.password"); err != nil {
 		t.Fatalf("expected u2 secret stored: %v", err)
 	}
 
@@ -139,7 +142,7 @@ func TestEncryptCredentials_DeletedInstancePruned(t *testing.T) {
 	if err := s.Save(cfg); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := v.Get("u2/upstream.password"); err == nil {
+	if _, err := v.Get("ns/u2/upstream.password"); err == nil {
 		t.Fatal("expected u2 secret pruned after instance deletion")
 	}
 }
@@ -148,6 +151,7 @@ func TestEncryptCredentials_ToggleOffRestoresPlaintext(t *testing.T) {
 	s, v := encryptedStore(t)
 	cfg := validCfg()
 	cfg.EncryptCredentials = true
+	cfg.VaultNamespace = "ns"
 	cfg.Instances[0].Upstream.Password = "pw"
 	if err := s.Save(cfg); err != nil {
 		t.Fatal(err)
@@ -167,10 +171,50 @@ func TestEncryptCredentials_ToggleOffRestoresPlaintext(t *testing.T) {
 	}
 }
 
+func TestEncryptCredentials_NamespacesIsolateConfigs(t *testing.T) {
+	// Two portable configs sharing one vault, both with the default instance id
+	// and default listen port, must not overwrite or prune each other's secrets.
+	v := newMemVault()
+	mk := func(pw string) *Store {
+		st := NewStoreAt(filepath.Join(t.TempDir(), "config.json"))
+		st.SetVault(v)
+		c := validCfg()
+		c.EncryptCredentials = true
+		c.Instances[0].Upstream.Password = pw
+		if err := st.Save(c); err != nil {
+			t.Fatalf("save %s: %v", pw, err)
+		}
+		return st
+	}
+	a := mk("secretA")
+	b := mk("secretB") // saving B must not clobber/prune A's entries
+
+	// Both configs still load their own secret intact.
+	ca, err := a.Load()
+	if err != nil {
+		t.Fatalf("load A: %v", err)
+	}
+	if ca.Instances[0].Upstream.Password != "secretA" {
+		t.Fatalf("config A secret = %q, want secretA (clobbered by B?)", ca.Instances[0].Upstream.Password)
+	}
+	cb, err := b.Load()
+	if err != nil {
+		t.Fatalf("load B: %v", err)
+	}
+	if cb.Instances[0].Upstream.Password != "secretB" {
+		t.Fatalf("config B secret = %q, want secretB", cb.Instances[0].Upstream.Password)
+	}
+	// The two configs got distinct namespaces.
+	if ca.VaultNamespace == "" || cb.VaultNamespace == "" || ca.VaultNamespace == cb.VaultNamespace {
+		t.Fatalf("expected distinct non-empty namespaces, got %q and %q", ca.VaultNamespace, cb.VaultNamespace)
+	}
+}
+
 func TestEncryptCredentials_MissingVaultEntryFailsLoad(t *testing.T) {
 	s, _ := encryptedStore(t)
 	cfg := validCfg()
 	cfg.EncryptCredentials = true
+	cfg.VaultNamespace = "ns"
 	cfg.Instances[0].Upstream.Password = "pw"
 	if err := s.Save(cfg); err != nil {
 		t.Fatal(err)

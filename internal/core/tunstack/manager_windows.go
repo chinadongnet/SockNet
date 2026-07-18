@@ -241,18 +241,25 @@ func (m *Manager) configure(name string, tc config.TunConfig, bypass []string) e
 
 // manualPlan builds the full command list for the user to run in manual mode.
 // Gateway and interface index are placeholders (we run nothing to detect them).
+// Every upstream server (all group members) gets its own bypass route so none
+// of them loops back into the TUN adapter.
 func manualPlan(name string, tc config.TunConfig, bypass []string) []string {
-	server := "<上游服务器IP>"
-	if len(bypass) > 0 {
-		server = bypass[0]
-	}
-	return []string{
+	plan := []string{
 		fmt.Sprintf(`netsh interface ip set address name="%s" static %s %s`, name, tc.Address, tc.Netmask),
 		fmt.Sprintf(`netsh interface ip set dns name="%s" static %s`, name, tc.DNS),
-		fmt.Sprintf(`route add %s mask 255.255.255.255 <默认网关，ipconfig 查看> metric 1`, server),
+	}
+	servers := bypass
+	if len(servers) == 0 {
+		servers = []string{"<上游服务器IP>"}
+	}
+	for _, server := range servers {
+		plan = append(plan, fmt.Sprintf(`route add %s mask 255.255.255.255 <默认网关，ipconfig 查看> metric 1`, server))
+	}
+	plan = append(plan,
 		fmt.Sprintf(`route add 0.0.0.0 mask 128.0.0.0 %s metric 5 if <网卡索引，Get-NetAdapter 查看>`, tc.Address),
 		fmt.Sprintf(`route add 128.0.0.0 mask 128.0.0.0 %s metric 5 if <网卡索引>`, tc.Address),
-	}
+	)
+	return plan
 }
 
 // RoutePlan returns the route commands computed for the current/last session.

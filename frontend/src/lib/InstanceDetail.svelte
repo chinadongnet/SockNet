@@ -39,9 +39,21 @@
     if (t === "ssh" && (instance.upstream.port === 1080 || !instance.upstream.port)) instance.upstream.port = 22;
     if (t === "socks5" && (instance.upstream.port === 22 || !instance.upstream.port)) instance.upstream.port = 1080;
     if (t === "group") {
+      // A group aggregates other lines and uses none of this line's own auth —
+      // clear it so no obsolete secrets are persisted for the group.
+      instance.upstream.username = "";
+      instance.upstream.password = "";
+      instance.upstream.privateKey = "";
+      instance.upstream.passphrase = "";
+      instance.upstream.hostKey = "";
+      instance.upstream.credentialId = "";
       if (!instance.upstream.strategy) instance.upstream.strategy = "failover";
       if (!instance.upstream.memberIds) instance.upstream.memberIds = [];
       if (!instance.upstream.port) instance.upstream.port = 1; // unused for groups; keep schema happy
+    } else {
+      // Leaving group mode: drop group-only fields.
+      instance.upstream.strategy = "";
+      instance.upstream.memberIds = [];
     }
     instance = instance;
   }
@@ -55,6 +67,12 @@
     instance = instance;
   }
   $: memberCandidates = siblings.filter((s) => s.id !== instance.id && s.upstream.type !== "group");
+  // Selected member IDs that no longer point at a valid sibling (line deleted or
+  // converted to a group). Shown so the user can uncheck them — otherwise the
+  // config stays invalid and unsavable with no way to fix it in the UI.
+  $: staleMemberIds = (instance.upstream.memberIds ?? []).filter(
+    (id) => !memberCandidates.some((c) => c.id === id)
+  );
   function setAuthMode(m: "password" | "key") {
     sshAuthMode = m;
     if (m === "password") { instance.upstream.privateKey = ""; instance.upstream.passphrase = ""; }
@@ -165,7 +183,7 @@
           </div>
         </div>
         <div class="field"><span class="lbl">成员线路（按顺序作为优先级）</span>
-          {#if memberCandidates.length === 0}
+          {#if memberCandidates.length === 0 && staleMemberIds.length === 0}
             <div class="note warn-note">还没有可加入的线路 —— 先创建 SSH / SOCKS5 线路，再回来把它们加入组。</div>
           {:else}
             <div class="members">
@@ -177,6 +195,13 @@
                     disabled={running} />
                   <span class="mname">{cand.name || cand.id}</span>
                   <span class="mmeta mono">{cand.upstream.type === "ssh" ? "SSH" : "SOCKS5"} · {cand.upstream.host || "未配置"}</span>
+                </label>
+              {/each}
+              {#each staleMemberIds as id (id)}
+                <label class="member stale">
+                  <input type="checkbox" checked on:change={(e) => toggleMember(id, e.currentTarget.checked)} disabled={running} />
+                  <span class="mname">{id}</span>
+                  <span class="mmeta mono">已失效 —— 取消勾选以移除</span>
                 </label>
               {/each}
             </div>
@@ -386,6 +411,8 @@
   .members { display: flex; flex-direction: column; gap: 4px; }
   .member { display: flex; align-items: center; gap: 9px; padding: 7px 10px; border: 1px solid var(--border); border-radius: 8px; background: var(--input); cursor: pointer; font-size: 12.5px; }
   .member:hover { border-color: var(--border-strong); }
+  .member.stale { border-color: rgba(248,113,113,0.4); }
+  .member.stale .mname { color: var(--red); }
   .member input { width: auto; }
   .mname { font-weight: 600; color: var(--text); }
   .mmeta { font-size: 11px; color: var(--faint); margin-left: auto; }

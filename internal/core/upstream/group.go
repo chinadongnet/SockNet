@@ -118,11 +118,12 @@ func (g *Group) dialRace(ctx context.Context, network, address string) (net.Conn
 			ch <- result{conn, err, i}
 		}()
 	}
-	// drain cancels the in-flight dials and closes any late-established
-	// connections in the background so they are not leaked.
+	// drain collects and closes any late-established connections in the
+	// background so they are not leaked. The caller cancels the context FIRST so
+	// the losing dials unwind immediately (rather than hanging to their own
+	// timeout) instead of only after this loop has received them all.
 	drain := func(remaining int) {
 		go func() {
-			defer cancel()
 			for j := 0; j < remaining; j++ {
 				if late := <-ch; late.conn != nil {
 					_ = late.conn.Close()
@@ -149,6 +150,7 @@ func (g *Group) dialRace(ctx context.Context, network, address string) (net.Conn
 			finished++
 			if r.err == nil {
 				g.markUp(r.idx)
+				cancel() // cancel the losing dials now; the winner is already established
 				drain(launched - finished)
 				return r.conn, nil
 			}
@@ -164,7 +166,8 @@ func (g *Group) dialRace(ctx context.Context, network, address string) (net.Conn
 				stagger.Reset(0)
 			}
 		case <-ctx.Done():
-			// Caller cancelled; drain whatever was launched.
+			// Caller cancelled; propagate cancellation and drain what was launched.
+			cancel()
 			drain(launched - finished)
 			return nil, ctx.Err()
 		}

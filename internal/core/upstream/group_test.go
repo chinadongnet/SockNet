@@ -22,6 +22,7 @@ type fakeUp struct {
 	connectErr  error
 	connects    atomic.Int64
 	closes      atomic.Int64
+	cancelled   atomic.Bool
 	isConnector bool
 }
 
@@ -31,6 +32,7 @@ func (f *fakeUp) DialContext(ctx context.Context, network, address string) (net.
 		select {
 		case <-time.After(f.delay):
 		case <-ctx.Done():
+			f.cancelled.Store(true)
 			return nil, ctx.Err()
 		}
 	}
@@ -134,6 +136,29 @@ func TestGroupRaceFastestWins(t *testing.T) {
 	conn.Close()
 	if elapsed := time.Since(start); elapsed > time.Second {
 		t.Fatalf("race took %v, want well under the slow member's 2s", elapsed)
+	}
+}
+
+func TestGroupRaceCancelsLosers(t *testing.T) {
+	// Both members are launched (winner's delay exceeds the stagger), then the
+	// winner returns first. The still-in-flight loser must be cancelled promptly,
+	// not left running to its own long timeout.
+	winner := &fakeUp{name: "winner", delay: 300 * time.Millisecond}
+	loser := &fakeUp{name: "loser", delay: 5 * time.Second}
+	g := mustGroup(t, config.StrategyRace, winner, loser)
+
+	conn, err := g.DialContext(context.Background(), "tcp", "example.com:80")
+	if err != nil {
+		t.Fatalf("race dial: %v", err)
+	}
+	conn.Close()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && !loser.cancelled.Load() {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !loser.cancelled.Load() {
+		t.Fatal("losing dial was not cancelled promptly after the winner returned")
 	}
 }
 

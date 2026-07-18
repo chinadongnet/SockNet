@@ -42,6 +42,12 @@ type Config struct {
 	// this file into the OS credential vault (Windows Credential Manager) on
 	// save, leaving only placeholders on disk. Ignored on unsupported platforms.
 	EncryptCredentials bool `json:"encryptCredentials,omitempty"`
+
+	// VaultNamespace scopes this config's credential-vault entries so two
+	// portable copies/profiles never collide or prune each other's secrets. It
+	// is generated once when encryption is first enabled and travels in the file
+	// (it is not itself a secret).
+	VaultNamespace string `json:"vaultNamespace,omitempty"`
 }
 
 // Credential is a named, reusable auth account. It carries a username plus

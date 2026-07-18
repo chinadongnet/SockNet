@@ -1,12 +1,24 @@
 package config
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 )
+
+// newVaultNamespace returns a short random namespace for scoping credential-vault
+// entries to one config file.
+func newVaultNamespace() (string, error) {
+	var b [6]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(b[:]), nil
+}
 
 const configFileName = "config.json"
 
@@ -114,22 +126,33 @@ func (s *Store) Save(cfg Config) error {
 	cfg = cfg.clone()
 	cfg.Version = CurrentVersion
 
-	// Group members are resolved from MemberIDs at start time; don't persist the
-	// resolved copies (they would duplicate other lines' credentials on disk).
+	// Group members are a derived/resolved field, never a persisted one: they are
+	// rebuilt from MemberIDs at start time. Always strip them so their (possibly
+	// unsealed) credentials never reach disk — sealSecrets does not traverse
+	// nested members, so persisting them would leak plaintext keys/passwords.
 	for i := range cfg.Instances {
-		if u := &cfg.Instances[i].Upstream; u.Type == UpstreamGroup && len(u.MemberIDs) > 0 {
+		if u := &cfg.Instances[i].Upstream; u.Type == UpstreamGroup {
 			u.Members = nil
 		}
 	}
 
 	// Move secrets into the OS credential vault, or restore plaintext storage
-	// (clearing stale vault entries) when the option is off.
+	// (clearing this config's vault entries) when the option is off. All vault
+	// operations are scoped to this config's namespace so other configs/profiles
+	// are never read, overwritten, or pruned.
 	if cfg.EncryptCredentials && s.vault.Supported() {
+		if cfg.VaultNamespace == "" {
+			ns, err := newVaultNamespace()
+			if err != nil {
+				return fmt.Errorf("allocate credential namespace: %w", err)
+			}
+			cfg.VaultNamespace = ns
+		}
 		if err := sealSecrets(&cfg, s.vault); err != nil {
 			return err
 		}
 	} else if s.vault.Supported() {
-		pruneVault(s.vault, nil)
+		pruneVault(s.vault, nil, cfg.VaultNamespace)
 	}
 
 	dir := filepath.Dir(s.path)
