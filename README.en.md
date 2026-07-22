@@ -103,9 +103,17 @@ and the WebView2 runtime (bundled with Windows 11).
 go install github.com/wailsapp/wails/v2/cmd/wails@v2.6.0
 
 wails dev            # hot-reload development
-wails build          # produces build/bin/SockNet.exe
+wails build          # produces build/bin/SockNet.exe (host architecture)
 go test ./...        # core engine tests (no external dependencies)
+
+wails build -platform windows/amd64   # x64
+wails build -platform windows/arm64   # ARM64 (e.g. Snapdragon X / SQ devices)
 ```
+
+> Releases ship both **windows-amd64** and **windows-arm64** packages. The
+> `wintun.dll` required for the virtual NIC **must match the exe's
+> architecture** (release zips bundle the right one) — see
+> [third_party/wintun](third_party/wintun/README.md).
 
 > Pinned deps: `tun2socks/v2 v2.6.0` + a compatible gVisor, built with Go 1.25.
 > Set `GOTOOLCHAIN=local` to avoid an automatic toolchain download.

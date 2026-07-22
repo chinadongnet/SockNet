@@ -62,9 +62,14 @@ cmd/mocksocks5/    测试用本地 SOCKS5 服务
 go install github.com/wailsapp/wails/v2/cmd/wails@v2.6.0
 
 wails dev            # 开发（热重载）
-wails build          # 产出 build/bin/SockNet.exe
+wails build          # 产出 build/bin/SockNet.exe（当前架构）
 go test ./...        # 核心引擎测试（无需外部依赖）
+
+wails build -platform windows/amd64   # x64
+wails build -platform windows/arm64   # ARM64（如 Snapdragon X / SQ 系列设备）
 ```
+
+> 发布同时提供 **windows-amd64** 与 **windows-arm64** 安装包。虚拟网卡所需的 `wintun.dll` **必须与 exe 架构一致**（发布包已内置对应版本），详见 [third_party/wintun](third_party/wintun/README.md)。
 
 > 依赖锁定：`tun2socks/v2 v2.6.0` + 兼容版 gVisor，配合 Go 1.25。构建时设 `GOTOOLCHAIN=local` 避免自动下载新工具链。
 
