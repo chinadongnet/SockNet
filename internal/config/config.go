@@ -188,6 +188,21 @@ func (l ListenConfig) Addr() string {
 	return net.JoinHostPort(l.Host, strconv.Itoa(l.Port))
 }
 
+// DialAddr returns a connectable "host:port": an unspecified listen host
+// (0.0.0.0 or ::) is not a valid destination on Windows, so it is mapped to the
+// matching loopback. Used for the proxy's own public-IP/speed-test self-checks.
+func (l ListenConfig) DialAddr() string {
+	host := l.Host
+	if ip := net.ParseIP(host); ip != nil && ip.IsUnspecified() {
+		if ip.To4() != nil {
+			host = "127.0.0.1"
+		} else {
+			host = "::1"
+		}
+	}
+	return net.JoinHostPort(host, strconv.Itoa(l.Port))
+}
+
 // Addr returns the "host:port" address of the upstream.
 func (u UpstreamConfig) Addr() string {
 	return net.JoinHostPort(u.Host, strconv.Itoa(u.Port))
@@ -321,10 +336,18 @@ func (inst Instance) Validate() error {
 	if err := inst.Upstream.Validate(); err != nil {
 		return fmt.Errorf("upstream: %w", err)
 	}
-	if inst.Tun.Enabled && inst.Upstream.Type == UpstreamDirect {
-		// A TUN default route would capture the direct upstream's own outbound
-		// traffic and loop it back into the stack.
-		return errors.New("virtual NIC (global mode) cannot be combined with a direct-egress upstream")
+	if inst.Tun.Enabled {
+		// A TUN default route would capture a direct upstream's own outbound
+		// traffic and loop it back into the stack — reject direct egress whether
+		// it is the upstream itself or a resolved member of a group.
+		if inst.Upstream.Type == UpstreamDirect {
+			return errors.New("virtual NIC (global mode) cannot be combined with a direct-egress upstream")
+		}
+		for _, m := range inst.Upstream.Members {
+			if m.Type == UpstreamDirect {
+				return errors.New("virtual NIC (global mode) cannot be combined with a group containing a direct-egress member")
+			}
+		}
 	}
 	if inst.Tun.Enabled {
 		t := inst.Tun.WithDefaults()

@@ -294,7 +294,7 @@ func (a *App) proxyClient(id string, timeout time.Duration) (*http.Client, error
 	if state != core.StateRunning {
 		return nil, fmt.Errorf("instance is not running")
 	}
-	u := &url.URL{Scheme: "http", Host: inst.Listen.Addr()}
+	u := &url.URL{Scheme: "http", Host: inst.Listen.DialAddr()}
 	if inst.Listen.Auth != nil {
 		u.User = url.UserPassword(inst.Listen.Auth.Username, inst.Listen.Auth.Password)
 	}

@@ -9,6 +9,7 @@ import (
 	"bufio"
 	"net"
 	"sync"
+	"time"
 )
 
 // Listener wraps an inner listener. It satisfies net.Listener for the HTTP
@@ -40,13 +41,31 @@ func Wrap(inner net.Listener, socks func(net.Conn)) *Listener {
 }
 
 func (l *Listener) acceptLoop() {
+	var delay time.Duration // backoff after a temporary Accept error
 	for {
 		c, err := l.inner.Accept()
 		if err != nil {
+			// Temporary errors (e.g. EMFILE/ENFILE — out of file descriptors)
+			// are transient: back off and keep serving, mirroring the retry
+			// http.Server.Serve does, instead of taking the whole line offline.
+			if ne, ok := err.(net.Error); ok && ne.Temporary() { //nolint:staticcheck // Temporary() is the accept-retry signal
+				if delay == 0 {
+					delay = 5 * time.Millisecond
+				} else if delay *= 2; delay > time.Second {
+					delay = time.Second
+				}
+				select {
+				case <-time.After(delay):
+					continue
+				case <-l.done:
+					return
+				}
+			}
 			// Inner listener is gone (closed or fatal error): unblock Accept.
 			_ = l.Close()
 			return
 		}
+		delay = 0
 		go l.sniff(c)
 	}
 }

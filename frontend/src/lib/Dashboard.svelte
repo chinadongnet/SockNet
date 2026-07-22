@@ -30,7 +30,12 @@
   // The deployed proxy endpoint for a line (host:port with optional auth). The
   // same port speaks both protocols; scheme just labels the URL for the client.
   function proxyURL(inst: Instance, scheme: "http" | "socks5" = "http"): string {
-    const host = inst.listen.host === "0.0.0.0" ? "127.0.0.1" : inst.listen.host;
+    // Unspecified bind addresses aren't connectable — show the matching loopback.
+    let host = inst.listen.host;
+    if (host === "0.0.0.0") host = "127.0.0.1";
+    else if (host === "::") host = "::1";
+    // IPv6 literals must be bracketed to form a valid URL host.
+    if (host.includes(":")) host = `[${host}]`;
     const auth = inst.listen.auth ? `${inst.listen.auth.username}:${inst.listen.auth.password}@` : "";
     return `${scheme}://${auth}${host}:${inst.listen.port}`;
   }
