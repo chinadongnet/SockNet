@@ -160,6 +160,11 @@ type UpstreamConfig struct {
 	// Username/Password/PrivateKey/Passphrase are then left empty in the UI.
 	CredentialID string `json:"credentialId,omitempty"`
 
+	// LocalIP, when set, is the local interface address outbound connections to
+	// this upstream are bound to (multi-homed hosts: pick which NIC reaches the
+	// upstream). Empty = let the OS choose per its routing table.
+	LocalIP string `json:"localIP,omitempty"`
+
 	// SSH-specific (Type == "ssh").
 	PrivateKey string `json:"privateKey,omitempty"` // PEM private key / certificate contents (or a file path).
 	Passphrase string `json:"passphrase,omitempty"` // optional passphrase protecting the private key.
@@ -181,6 +186,21 @@ type BasicAuth struct {
 // Addr returns the "host:port" listen address.
 func (l ListenConfig) Addr() string {
 	return net.JoinHostPort(l.Host, strconv.Itoa(l.Port))
+}
+
+// DialAddr returns a connectable "host:port": an unspecified listen host
+// (0.0.0.0 or ::) is not a valid destination on Windows, so it is mapped to the
+// matching loopback. Used for the proxy's own public-IP/speed-test self-checks.
+func (l ListenConfig) DialAddr() string {
+	host := l.Host
+	if ip := net.ParseIP(host); ip != nil && ip.IsUnspecified() {
+		if ip.To4() != nil {
+			host = "127.0.0.1"
+		} else {
+			host = "::1"
+		}
+	}
+	return net.JoinHostPort(host, strconv.Itoa(l.Port))
 }
 
 // Addr returns the "host:port" address of the upstream.
@@ -317,6 +337,19 @@ func (inst Instance) Validate() error {
 		return fmt.Errorf("upstream: %w", err)
 	}
 	if inst.Tun.Enabled {
+		// A TUN default route would capture a direct upstream's own outbound
+		// traffic and loop it back into the stack — reject direct egress whether
+		// it is the upstream itself or a resolved member of a group.
+		if inst.Upstream.Type == UpstreamDirect {
+			return errors.New("virtual NIC (global mode) cannot be combined with a direct-egress upstream")
+		}
+		for _, m := range inst.Upstream.Members {
+			if m.Type == UpstreamDirect {
+				return errors.New("virtual NIC (global mode) cannot be combined with a group containing a direct-egress member")
+			}
+		}
+	}
+	if inst.Tun.Enabled {
 		t := inst.Tun.WithDefaults()
 		if net.ParseIP(t.Address) == nil {
 			return fmt.Errorf("virtual NIC address %q is not a valid IP", t.Address)
@@ -414,17 +447,25 @@ func (c Config) ResolveUpstream(u UpstreamConfig) (UpstreamConfig, error) {
 // upstream, or every member's host for a group.
 func (u UpstreamConfig) BypassHosts() []string {
 	if u.Type != UpstreamGroup {
+		if u.Host == "" { // direct egress: no server to bypass
+			return nil
+		}
 		return []string{u.Host}
 	}
 	hosts := make([]string, 0, len(u.Members))
 	for _, m := range u.Members {
-		hosts = append(hosts, m.Host)
+		if m.Host != "" {
+			hosts = append(hosts, m.Host)
+		}
 	}
 	return hosts
 }
 
 // Validate checks a single upstream configuration.
 func (u UpstreamConfig) Validate() error {
+	if u.LocalIP != "" && net.ParseIP(u.LocalIP) == nil {
+		return fmt.Errorf("egress local IP %q is not a valid IP address", u.LocalIP)
+	}
 	if u.Type == UpstreamGroup {
 		switch u.Strategy {
 		case "", StrategyFailover, StrategyRace, StrategyRoundRobin:
@@ -443,6 +484,11 @@ func (u UpstreamConfig) Validate() error {
 				return fmt.Errorf("member %d: %w", i+1, err)
 			}
 		}
+		return nil
+	}
+	if u.Type == UpstreamDirect {
+		// Direct egress has no server or credentials; LocalIP (validated above)
+		// optionally pins the outbound NIC.
 		return nil
 	}
 	if u.Host == "" {

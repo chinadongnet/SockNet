@@ -76,6 +76,63 @@ func TestValidate_DisabledDraftAllowed(t *testing.T) {
 	}
 }
 
+func TestValidate_DirectUpstream(t *testing.T) {
+	// A direct-egress line needs no server, port, or credentials.
+	c := validCfg()
+	c.Instances[0].Upstream = UpstreamConfig{ID: "d", Type: UpstreamDirect}
+	if err := c.Validate(); err != nil {
+		t.Fatalf("direct upstream should validate, got %v", err)
+	}
+
+	// An optional egress bind IP must be a valid IP when set.
+	c.Instances[0].Upstream.LocalIP = "192.168.1.10"
+	if err := c.Validate(); err != nil {
+		t.Fatalf("direct upstream with localIP should validate, got %v", err)
+	}
+	c.Instances[0].Upstream.LocalIP = "not-an-ip"
+	if err := c.Validate(); err == nil {
+		t.Fatal("expected error for invalid localIP")
+	}
+
+	// Direct + virtual NIC is a routing loop and must be rejected.
+	c.Instances[0].Upstream.LocalIP = ""
+	c.Instances[0].Tun.Enabled = true
+	if err := c.Validate(); err == nil {
+		t.Fatal("expected error for direct upstream with TUN enabled")
+	}
+}
+
+func TestValidate_Group_DirectMemberWithTun(t *testing.T) {
+	// A group whose member is a direct-egress line would loop the direct
+	// member's own traffic through the TUN default route, just like a top-level
+	// direct upstream — so a TUN-enabled group with a direct member is rejected.
+	c := groupCfg()
+	c.Instances[0].Upstream = UpstreamConfig{ID: "d", Type: UpstreamDirect}
+	if err := c.Validate(); err != nil {
+		t.Fatalf("group with a direct member (no TUN) should validate, got %v", err)
+	}
+	c.Instances[2].Tun.Enabled = true
+	if err := c.Validate(); err == nil {
+		t.Fatal("expected error for TUN-enabled group containing a direct member")
+	}
+}
+
+func TestListenConfig_DialAddr(t *testing.T) {
+	cases := []struct{ host, want string }{
+		{"127.0.0.1", "127.0.0.1:18080"},
+		{"0.0.0.0", "127.0.0.1:18080"},   // unspecified IPv4 → loopback
+		{"::", "[::1]:18080"},            // unspecified IPv6 → loopback, bracketed
+		{"192.168.1.5", "192.168.1.5:18080"},
+		{"::1", "[::1]:18080"},           // IPv6 literal stays bracketed
+	}
+	for _, tc := range cases {
+		l := ListenConfig{Host: tc.host, Port: 18080}
+		if got := l.DialAddr(); got != tc.want {
+			t.Errorf("DialAddr(%q) = %q, want %q", tc.host, got, tc.want)
+		}
+	}
+}
+
 func TestValidate_NoInstances(t *testing.T) {
 	c := Config{Version: CurrentVersion}
 	if err := c.Validate(); err == nil {

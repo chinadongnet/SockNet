@@ -62,18 +62,23 @@ cmd/mocksocks5/    测试用本地 SOCKS5 服务
 go install github.com/wailsapp/wails/v2/cmd/wails@v2.6.0
 
 wails dev            # 开发（热重载）
-wails build          # 产出 build/bin/SockNet.exe
+wails build          # 产出 build/bin/SockNet.exe（当前架构）
 go test ./...        # 核心引擎测试（无需外部依赖）
+
+wails build -platform windows/amd64   # x64
+wails build -platform windows/arm64   # ARM64（如 Snapdragon X / SQ 系列设备）
 ```
+
+> 发布同时提供 **windows-amd64** 与 **windows-arm64** 安装包。虚拟网卡所需的 `wintun.dll` **必须与 exe 架构一致**（发布包已内置对应版本），详见 [third_party/wintun](third_party/wintun/README.md)。
 
 > 依赖锁定：`tun2socks/v2 v2.6.0` + 兼容版 gVisor，配合 Go 1.25。构建时设 `GOTOOLCHAIN=local` 避免自动下载新工具链。
 
 ## 使用
 
 1. 打开 `SockNet.exe` → 左侧「+ 添加线路」。
-2. 选上游类型（SSH / SOCKS5），填服务器地址；SSH 填账户 + 密码或「证书（私钥）」。点「测试上游」验证。
+2. 选上游类型（SSH / SOCKS5 / 线路组 / 直连），填服务器地址；SSH 填账户 + 密码或「证书（私钥）」。点「测试上游」验证。**直连**不需要服务器：把本机（可指定某块网卡）的网络出口直接发布为代理，多网卡/多宽带机器可为每块网卡各建一条直连线路，同时输出多个代理。
 3. 设本地代理端口（默认 18080，多线路自动递增）。虚拟网卡默认关闭，需要全局代理再开启。
-4. 点该线路「启动」或顶部「全部启动」→ 把浏览器/程序的 HTTP 代理指向 `http://127.0.0.1:<端口>`。
+4. 点该线路「启动」或顶部「全部启动」→ 把浏览器/程序的代理指向 `http://127.0.0.1:<端口>`（HTTP）或 `socks5://127.0.0.1:<端口>`（SOCKS5，同一端口自动识别协议）。
 5. 连上后查看**公网出口 IP** 并「测速」。
 
 ### 虚拟网卡 / 全局模式（Windows）
@@ -107,7 +112,7 @@ go test ./...        # 核心引擎测试（无需外部依赖）
 
 - 默认配置（含密码/私钥）以明文 JSON 存于 exe 目录，与 clash/v2ray 等同类工具一致；请妥善保管，勿提交到版本库（已默认忽略）。
 - **凭据加密存储**（左侧栏开关）：开启后密码/私钥/passphrase 写入 **Windows 凭据管理器**（当前用户 DPAPI 加密），`config.json` 中仅保留 `@wincred` 占位符；大私钥自动分块存储。注意开启后配置不再可整体便携迁移（凭据跟随 Windows 用户）。
-- 本地代理默认仅监听 `127.0.0.1`。
+- 本地代理默认仅监听 `127.0.0.1`；可在线路的「监听地址」中改为局域网（`0.0.0.0`）或指定网卡 IP，对外开放时建议开启本地代理认证。
 - SSH 主机指纹默认不校验（会告警）；填入 `SHA256:` 指纹可防中间人。
 
 ## 路线图
@@ -120,6 +125,9 @@ go test ./...        # 核心引擎测试（无需外部依赖）
 - [x] 多线路 fallback / 竞速 / 负载均衡（线路组）
 - [x] 全局模式 UDP 全量支持（SOCKS5 上游，UDP ASSOCIATE）
 - [x] 凭据加密存储（Windows 凭据管理器，可选）
+- [x] 本地代理同端口支持 SOCKS5（CONNECT，与 HTTP 共用端口/认证）
+- [x] 上游出口网卡选择（多网卡机器指定连接上游走哪块网卡）
+- [x] 直连线路：本机网络（按网卡）直接输出为 HTTP/SOCKS5 代理
 
 ## 更新日志
 

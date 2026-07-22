@@ -51,7 +51,7 @@
     const id = `instance-${Date.now()}`;
     const inst: Instance = {
       id, name: `线路 ${n}`, enabled: true,
-      upstream: { id, type: "ssh", host: "", port: 22, username: "", password: "", privateKey: "", passphrase: "", hostKey: "", credentialId: config.defaultCredentialId ?? "" },
+      upstream: { id, type: "ssh", host: "", port: 22, username: "", password: "", privateKey: "", passphrase: "", hostKey: "", credentialId: config.defaultCredentialId ?? "", localIP: "" },
       listen: { host: "127.0.0.1", port, auth: null },
       tun: { enabled: false, name: `SockNet${n}`, address: `10.6.${6 + n}.1`, netmask: "255.255.255.0", dns: "1.1.1.1", mtu: 1500, manualRoute: false },
     };

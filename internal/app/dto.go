@@ -30,6 +30,12 @@ type SpeedResult struct {
 	Error        string  `json:"error,omitempty"`
 }
 
+// NetInterface is one local NIC address offered as an upstream egress bind IP.
+type NetInterface struct {
+	Name string `json:"name"` // adapter name, e.g. "以太网"
+	IP   string `json:"ip"`   // address literal, e.g. "192.168.21.150"
+}
+
 // ExportResult reports the outcome of writing the config to a chosen file.
 // Cancelled = the user dismissed the save dialog (Exported false, no Error).
 type ExportResult struct {

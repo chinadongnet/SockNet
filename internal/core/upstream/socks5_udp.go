@@ -26,7 +26,7 @@ func (s *SOCKS5) ListenPacket(ctx context.Context, network, address string) (net
 		return nil, fmt.Errorf("socks5: unsupported packet network %q", network)
 	}
 
-	d := net.Dialer{Timeout: s.dialTimeout}
+	d := net.Dialer{Timeout: s.dialTimeout, LocalAddr: localTCPAddr(s.localIP)}
 	tcp, err := d.DialContext(ctx, "tcp", s.addr)
 	if err != nil {
 		return nil, fmt.Errorf("socks5 udp associate: dial %s: %w", s.addr, err)
@@ -44,7 +44,7 @@ func (s *SOCKS5) ListenPacket(ctx context.Context, network, address string) (net
 	}
 	_ = tcp.SetDeadline(time.Time{}) // association lives as long as the TCP conn
 
-	udp, err := net.DialUDP("udp", nil, relay)
+	udp, err := net.DialUDP("udp", localUDPAddr(s.localIP), relay)
 	if err != nil {
 		_ = tcp.Close()
 		return nil, fmt.Errorf("socks5 udp relay %s: %w", relay, err)

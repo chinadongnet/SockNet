@@ -54,7 +54,7 @@
   $: grandTotal = totalDown + totalUp;
 
   // Upstream-type distribution (from config).
-  $: typeDist = ["ssh", "socks5", "group"]
+  $: typeDist = ["ssh", "socks5", "group", "direct"]
     .map((t) => ({ t, n: config.instances.filter((i) => i.upstream.type === t).length }))
     .filter((d) => d.n > 0);
   $: maxType = typeDist.length ? Math.max(...typeDist.map((d) => d.n)) : 0;

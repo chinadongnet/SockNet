@@ -12,7 +12,7 @@
   "info": {
     "companyName": "chinadong",
     "productName": "SockNet",
-    "productVersion": "0.2.0",
+    "productVersion": "0.3.0",
     "copyright": "Copyright © 2026 chinadong",
     "comments": "多线路 SSH/SOCKS5 → HTTP 代理 + 虚拟网卡"
   }

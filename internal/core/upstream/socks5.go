@@ -26,6 +26,7 @@ type SOCKS5 struct {
 	name        string
 	addr        string
 	user, pass  string // kept for the UDP ASSOCIATE control handshake
+	localIP     net.IP // optional egress bind address (nil = OS default)
 	dialer      proxy.Dialer
 	ctxDialer   proxy.ContextDialer
 	dialTimeout time.Duration
@@ -40,7 +41,8 @@ func NewSOCKS5(cfg config.UpstreamConfig, dialTimeout time.Duration) (*SOCKS5, e
 	if cfg.Username != "" || cfg.Password != "" {
 		auth = &proxy.Auth{User: cfg.Username, Password: cfg.Password}
 	}
-	fwd := &net.Dialer{Timeout: dialTimeout}
+	localIP := net.ParseIP(cfg.LocalIP) // nil when unset/invalid; Validate rejects invalid earlier
+	fwd := &net.Dialer{Timeout: dialTimeout, LocalAddr: localTCPAddr(localIP)}
 	d, err := proxy.SOCKS5("tcp", cfg.Addr(), auth, fwd)
 	if err != nil {
 		return nil, fmt.Errorf("build socks5 dialer: %w", err)
@@ -50,6 +52,7 @@ func NewSOCKS5(cfg config.UpstreamConfig, dialTimeout time.Duration) (*SOCKS5, e
 		addr:        cfg.Addr(),
 		user:        cfg.Username,
 		pass:        cfg.Password,
+		localIP:     localIP,
 		dialer:      d,
 		dialTimeout: dialTimeout,
 	}
@@ -100,6 +103,22 @@ func (s *SOCKS5) Check(ctx context.Context) error {
 	}
 	_ = conn.Close()
 	return nil
+}
+
+// localTCPAddr / localUDPAddr convert an optional egress bind IP into dialer
+// local addresses (nil = let the OS choose).
+func localTCPAddr(ip net.IP) net.Addr {
+	if ip == nil {
+		return nil
+	}
+	return &net.TCPAddr{IP: ip}
+}
+
+func localUDPAddr(ip net.IP) *net.UDPAddr {
+	if ip == nil {
+		return nil
+	}
+	return &net.UDPAddr{IP: ip}
 }
 
 func upstreamName(cfg config.UpstreamConfig) string {

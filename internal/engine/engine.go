@@ -16,6 +16,8 @@ import (
 	"github.com/chinadong/socknet/internal/config"
 	"github.com/chinadong/socknet/internal/core"
 	"github.com/chinadong/socknet/internal/core/httpproxy"
+	"github.com/chinadong/socknet/internal/core/mixed"
+	"github.com/chinadong/socknet/internal/core/socksproxy"
 	"github.com/chinadong/socknet/internal/core/stats"
 	"github.com/chinadong/socknet/internal/core/tunstack"
 	"github.com/chinadong/socknet/internal/core/upstream"
@@ -118,7 +120,7 @@ func BuildUpstream(cfg config.UpstreamConfig) (core.Upstream, error) {
 	case config.UpstreamSSH:
 		return upstream.NewSSH(cfg, 15*time.Second)
 	case config.UpstreamDirect:
-		return upstream.NewDirect(10 * time.Second), nil
+		return upstream.NewDirect(cfg.LocalIP, 10*time.Second), nil
 	case config.UpstreamGroup:
 		if len(cfg.Members) == 0 {
 			return nil, errors.New("group upstream has no resolved members (save the config first)")
@@ -217,6 +219,10 @@ func (e *Engine) Start(inst config.Instance) error {
 	st.SetUpstreamState("ok")
 	prx := httpproxy.New(up, st, e.log, inst.Listen.Auth)
 	srv := &http.Server{Handler: prx.Handler()}
+	// One port, two protocols: SOCKS5 connections (first byte 0x05) are split
+	// off to the SOCKS5 handler; everything else reaches the HTTP server.
+	socks := socksproxy.New(up, st, e.log, inst.Listen.Auth)
+	ml := mixed.Wrap(ln, socks.Handle)
 
 	_, cancel := context.WithCancel(context.Background())
 
@@ -235,9 +241,9 @@ func (e *Engine) Start(inst config.Instance) error {
 	e.setState(core.StateRunning, nil)
 	e.mu.Unlock()
 
-	e.log.Info("proxy listening on " + ln.Addr().String() + " via upstream " + up.Name())
+	e.log.Info("proxy listening on " + ln.Addr().String() + " (HTTP + SOCKS5) via upstream " + up.Name())
 
-	go e.serve(srv, ln)
+	go e.serve(srv, ml)
 	go e.tick()
 	return nil
 }

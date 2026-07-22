@@ -23,6 +23,8 @@ export interface UpstreamConfig {
   hostKey?: string;
   // credentialId: reference a reusable auth account instead of inline credentials
   credentialId?: string;
+  // localIP: bind outbound connections to this local NIC address ("" = auto)
+  localIP?: string;
   // group-specific: aggregate other lines for failover / racing / balancing
   strategy?: string; // "failover" | "race" | "roundrobin"
   memberIds?: string[];
@@ -127,6 +129,12 @@ export interface ImportResult {
   path?: string;
   config: Config;
   error?: string;
+}
+
+// NetInterface is one local NIC address offered as an upstream egress bind IP.
+export interface NetInterface {
+  name: string;
+  ip: string;
 }
 
 export interface LogEntry {

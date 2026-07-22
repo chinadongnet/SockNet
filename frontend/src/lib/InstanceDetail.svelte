@@ -1,7 +1,7 @@
 <script lang="ts">
   import { createEventDispatcher, onMount, onDestroy } from "svelte";
-  import { testUpstream, getPublicIP, runSpeedTest, getTunRoutePlan } from "./api";
-  import type { Instance, InstanceStatus, PlatformInfo, TestResult, IPResult, SpeedResult, Credential } from "./types";
+  import { testUpstream, getPublicIP, runSpeedTest, getTunRoutePlan, listNetInterfaces } from "./api";
+  import type { Instance, InstanceStatus, PlatformInfo, TestResult, IPResult, SpeedResult, Credential, NetInterface } from "./types";
   import { bytes, uptime } from "./format";
 
   export let instance: Instance;
@@ -25,6 +25,10 @@
   let timer: ReturnType<typeof setInterval>;
   onMount(() => { timer = setInterval(() => (now = Date.now()), 1000); });
   onDestroy(() => clearInterval(timer));
+
+  let ifaces: NetInterface[] = [];
+  onMount(async () => { try { ifaces = await listNetInterfaces(); } catch (_) {} });
+  function setLocalIP(ip: string) { instance.upstream.localIP = ip; instance = instance; }
   let uptimeText = "";
   $: { now; uptimeText = uptime(status?.stats.since ?? ""); }
 
@@ -34,26 +38,32 @@
     try { const r: TestResult = await testUpstream(instance.upstream); if (r.ok) testMsg = `连接成功 · ${r.latencyMs} ms`; else testErr = r.error || "测试失败"; }
     catch (e) { testErr = String(e); } finally { testing = false; }
   }
-  function setType(t: "socks5" | "ssh" | "group") {
+  function setType(t: "socks5" | "ssh" | "group" | "direct") {
     instance.upstream.type = t;
     if (t === "ssh" && (instance.upstream.port === 1080 || !instance.upstream.port)) instance.upstream.port = 22;
     if (t === "socks5" && (instance.upstream.port === 22 || !instance.upstream.port)) instance.upstream.port = 1080;
-    if (t === "group") {
-      // A group aggregates other lines and uses none of this line's own auth —
-      // clear it so no obsolete secrets are persisted for the group.
+    if (t === "group" || t === "direct") {
+      // Groups aggregate other lines; direct egress has no server — neither
+      // uses this line's own auth, so clear it (no obsolete secrets persisted).
       instance.upstream.username = "";
       instance.upstream.password = "";
       instance.upstream.privateKey = "";
       instance.upstream.passphrase = "";
       instance.upstream.hostKey = "";
       instance.upstream.credentialId = "";
+      if (!instance.upstream.port) instance.upstream.port = 1; // unused; keep schema happy
+    }
+    if (t === "group") {
       if (!instance.upstream.strategy) instance.upstream.strategy = "failover";
       if (!instance.upstream.memberIds) instance.upstream.memberIds = [];
-      if (!instance.upstream.port) instance.upstream.port = 1; // unused for groups; keep schema happy
     } else {
       // Leaving group mode: drop group-only fields.
       instance.upstream.strategy = "";
       instance.upstream.memberIds = [];
+    }
+    if (t === "direct") {
+      instance.upstream.host = "";
+      instance.tun.enabled = false; // TUN would loop direct egress traffic back into itself
     }
     instance = instance;
   }
@@ -89,6 +99,16 @@
   $: selectedCred = credentials.find((c) => c.id === instance.upstream.credentialId) ?? null;
   function toggleLocalAuth(on: boolean) { instance.listen.auth = on ? { username: "", password: "" } : null; instance = instance; }
 
+  type BindMode = "local" | "lan" | "custom";
+  let bindMode: BindMode =
+    instance.listen.host === "0.0.0.0" ? "lan" : instance.listen.host === "127.0.0.1" ? "local" : "custom";
+  function setBindMode(m: BindMode) {
+    bindMode = m;
+    if (m === "local") instance.listen.host = "127.0.0.1";
+    else if (m === "lan") instance.listen.host = "0.0.0.0";
+    instance = instance;
+  }
+
   let ip = "", ipErr = "", loadingIP = false, ipFetched = false;
   $: if (!running) { ipFetched = false; ip = ""; ipErr = ""; speed = null; speedErr = ""; }
   $: if (running && !ipFetched) { ipFetched = true; refreshIP(); }
@@ -113,7 +133,9 @@
     `route add 0.0.0.0 mask 128.0.0.0 ${instance.tun.address} metric 5 if <网卡索引>`,
     `route add 128.0.0.0 mask 128.0.0.0 ${instance.tun.address} metric 5 if <网卡索引>`,
   ];
-  $: canTest = isGroup
+  $: canTest = isDirect
+    ? true
+    : isGroup
     ? (instance.upstream.memberIds?.length ?? 0) > 0
     : usingCred
     ? !!instance.upstream.host
@@ -121,6 +143,7 @@
       (!!instance.upstream.username && (sshAuthMode === "key" ? !!instance.upstream.privateKey : !!instance.upstream.password)));
   $: isSSH = instance.upstream.type === "ssh";
   $: isGroup = instance.upstream.type === "group";
+  $: isDirect = instance.upstream.type === "direct";
 </script>
 
 <div class="detail">
@@ -169,9 +192,10 @@
       <div class="sechead">
         <span class="tag">上游</span>
         <div class="seg sm">
-          <button class:active={!isSSH && !isGroup} on:click={() => setType("socks5")} disabled={running}>SOCKS5</button>
+          <button class:active={!isSSH && !isGroup && !isDirect} on:click={() => setType("socks5")} disabled={running}>SOCKS5</button>
           <button class:active={isSSH} on:click={() => setType("ssh")} disabled={running}>SSH 隧道</button>
           <button class:active={isGroup} on:click={() => setType("group")} disabled={running}>线路组</button>
+          <button class:active={isDirect} on:click={() => setType("direct")} disabled={running} title="不经过远程服务器，把本机某块网卡的网络出口发布为代理">直连</button>
         </div>
       </div>
       {#if isGroup}
@@ -194,7 +218,7 @@
                     on:change={(e) => toggleMember(cand.id, e.currentTarget.checked)}
                     disabled={running} />
                   <span class="mname">{cand.name || cand.id}</span>
-                  <span class="mmeta mono">{cand.upstream.type === "ssh" ? "SSH" : "SOCKS5"} · {cand.upstream.host || "未配置"}</span>
+                  <span class="mmeta mono">{cand.upstream.type === "ssh" ? "SSH" : cand.upstream.type === "direct" ? "直连" : "SOCKS5"} · {cand.upstream.type === "direct" ? (cand.upstream.localIP || "本机") : (cand.upstream.host || "未配置")}</span>
                 </label>
               {/each}
               {#each staleMemberIds as id (id)}
@@ -207,6 +231,17 @@
             </div>
           {/if}
         </div>
+      {:else if isDirect}
+        <div class="note cred-note">直连模式：不经过远程服务器，把本机的网络出口发布为 HTTP / SOCKS5 代理。多网卡（多宽带）机器可为每块网卡各建一条直连线路、各占一个端口，即可同时输出多个代理。</div>
+        <label class="field"><span class="lbl">出口网卡（此代理的流量从哪块网卡出去，默认按系统路由表）</span>
+          <select class="credsel" value={instance.upstream.localIP ?? ""} on:change={(e) => setLocalIP(e.currentTarget.value)} disabled={running}>
+            <option value="">自动（按系统路由表）</option>
+            {#each ifaces as f (f.ip)}<option value={f.ip}>{f.ip} — {f.name}</option>{/each}
+            {#if instance.upstream.localIP && !ifaces.some((f) => f.ip === instance.upstream.localIP)}
+              <option value={instance.upstream.localIP}>{instance.upstream.localIP}（已保存，当前不在网卡列表）</option>
+            {/if}
+          </select>
+        </label>
       {:else}
       <div class="grid gcols">
         <label class="field g-host"><span class="lbl">服务器 IP / 主机</span>
@@ -269,13 +304,32 @@
     <!-- 本地代理端口 + 虚拟网卡（紧凑行） -->
     <div class="sec compact">
       <div class="cline">
-        <span class="tag">本地代理端口</span>
+        <span class="tag">本地代理端口 <span class="tagmeta">同端口支持 HTTP + SOCKS5</span></span>
         <input class="portin" type="number" bind:value={instance.listen.port} disabled={running} />
       </div>
       <div class="cline">
-        <span class="tag">虚拟网卡（全局代理）</span>
-        <label class="switch"><input type="checkbox" bind:checked={instance.tun.enabled} disabled={running || !platform.tunSupported} /><span class="slider"></span></label>
+        <span class="tag">监听地址</span>
+        <div class="seg sm">
+          <button class:active={bindMode === "local"} on:click={() => setBindMode("local")} disabled={running} title="绑定 127.0.0.1，仅本机可访问">仅本机</button>
+          <button class:active={bindMode === "lan"} on:click={() => setBindMode("lan")} disabled={running} title="绑定 0.0.0.0，局域网内其他主机可访问">局域网</button>
+          <button class:active={bindMode === "custom"} on:click={() => setBindMode("custom")} disabled={running} title="绑定本机指定网卡的 IP">指定 IP</button>
+        </div>
       </div>
+      {#if bindMode === "custom"}
+        <div class="cline sub">
+          <span class="lbl">绑定 IP（本机某网卡地址）</span>
+          <input class="ipin wide" bind:value={instance.listen.host} disabled={running} placeholder="192.168.1.100" />
+        </div>
+      {/if}
+      {#if instance.listen.host !== "127.0.0.1"}
+        <div class="note warn-note">代理将对网络上其他主机开放（Windows 可能弹出防火墙授权）。建议在「高级设置」中开启本地代理认证。</div>
+      {/if}
+      <div class="cline">
+        <span class="tag">虚拟网卡（全局代理）</span>
+        <label class="switch" title={isDirect ? "直连线路不支持全局模式：默认路由会把直连出口的流量绕回虚拟网卡形成回环" : ""}>
+          <input type="checkbox" bind:checked={instance.tun.enabled} disabled={running || !platform.tunSupported || isDirect} /><span class="slider"></span></label>
+      </div>
+      {#if isDirect}<div class="note warn-note">直连线路不支持虚拟网卡/全局模式（会形成路由回环）。</div>{/if}
       {#if instance.tun.enabled && platform.tunSupported}
         {#if !platform.isAdmin}<div class="note warn-note">⚠ 需以管理员身份运行，且程序目录需有 <code class="mono">wintun.dll</code>。</div>{/if}
         <div class="cline sub">
@@ -301,11 +355,23 @@
               <label class="field"><span class="lbl">私钥密码（若加密）</span><input type="password" bind:value={instance.upstream.passphrase} disabled={running} autocomplete="off" /></label>
             {/if}
             <label class="field"><span class="lbl">主机指纹 SHA256（防中间人，留空不校验）</span><input bind:value={instance.upstream.hostKey} disabled={running} placeholder="SHA256:…" autocomplete="off" /></label>
-          {:else if !isGroup && !usingCred}
+          {:else if !isGroup && !isDirect && !usingCred}
             <div class="grid">
               <label class="field"><span class="lbl">SOCKS5 用户名（可选）</span><input bind:value={instance.upstream.username} disabled={running} autocomplete="off" /></label>
               <label class="field"><span class="lbl">SOCKS5 密码（可选）</span><input type="password" bind:value={instance.upstream.password} disabled={running} autocomplete="off" /></label>
             </div>
+          {/if}
+
+          {#if !isGroup && !isDirect}
+            <label class="field"><span class="lbl">出口网卡（连接上游使用的本地网卡，多网卡机器可指定走哪块网）</span>
+              <select class="credsel" value={instance.upstream.localIP ?? ""} on:change={(e) => setLocalIP(e.currentTarget.value)} disabled={running}>
+                <option value="">自动（按系统路由表）</option>
+                {#each ifaces as f (f.ip)}<option value={f.ip}>{f.ip} — {f.name}</option>{/each}
+                {#if instance.upstream.localIP && !ifaces.some((f) => f.ip === instance.upstream.localIP)}
+                  <option value={instance.upstream.localIP}>{instance.upstream.localIP}（已保存，当前不在网卡列表）</option>
+                {/if}
+              </select>
+            </label>
           {/if}
 
           <div class="cline sub">
@@ -390,7 +456,9 @@
   .cline.sub { padding-top: 10px; }
   .cline.incl { cursor: pointer; }
   .cline .tag { font-weight: 600; }
+  .tagmeta { font-size: 10.5px; font-weight: 500; color: var(--faint); margin-left: 6px; }
   .portin, .ipin { width: 120px; text-align: center; }
+  .ipin.wide { width: 160px; }
   .prow { display: flex; align-items: center; gap: 12px; margin-top: 12px; }
 
   .adv { margin-top: 8px; padding-top: 12px; border-top: 1px dashed var(--border); }
