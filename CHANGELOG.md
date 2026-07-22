@@ -20,6 +20,15 @@
 
 - `config.Store` 增加互斥锁并新增 `Update`：此前 `Load`/`Save` 无同步，Wails 方法并发时读-改-写可能用旧快照覆盖新配置。
 
+### 文档
+
+- README（中/英）同步至最新架构：包结构补上 `mixed`（同端口协议分流）、`socksproxy`、`flowlog` 三个包，并把架构说明拆成「入站 / 出站」两条链路分别讲清。
+- 功能列表补齐 v0.3.0 起的能力：直连上游、HTTP + SOCKS5 同端口、出口网卡选择、监听地址、详情统计；「上游两种」更正为三种 + 线路组。
+- 配置文件章节改为字段表，补充 `detailStats`、`upstream.localIP`、`listen.host/auth` 等新字段。
+- 修正 Wails CLI 版本（README 写的 `v2.6.0` 与 `go.mod` 的 `v2.13.0` 不一致），并把 `wintun.dll` 的说明从「amd64」更正为「必须与 exe 架构一致」。
+- `examples/config.example.json` 补上直连线路、局域网监听 + 本地认证、`detailStats`，并新增 `TestExampleConfigIsValid` 用真实 schema 校验该示例，防止文档示例随代码漂移。
+- `scripts/test-proxies.ps1` 纳入版本库：此前两份 README 都在介绍它，但它只存在于被 gitignore 的 `build/bin/`，克隆仓库的人根本找不到。
+
 ## v0.3.0 — 2026-07-22
 
 本地代理同端口支持 SOCKS5、上游出口网卡选择、监听地址可配置，以及新增直连线路（本机网络出口直接发布为代理）。

@@ -5,7 +5,7 @@
 [![CI](https://github.com/chinadongnet/SockNet/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/chinadongnet/SockNet/actions/workflows/ci.yml?query=branch%3Amain)
 [![Release](https://img.shields.io/github/v/release/chinadongnet/SockNet?sort=semver)](https://github.com/chinadongnet/SockNet/releases/latest)
 
-一个带图形界面的**多线路网络协议转换应用**。每条线路 = 一个上游（SSH 隧道 / SOCKS5）+ 一个独立的本机 **HTTP 代理**端口 + 一块可选的独立**虚拟网卡**（全局代理）。可整体「全部启动」，也可单条启停；每条线路连上后显示其**公网出口 IP** 并可**测速**。
+一个带图形界面的**多线路网络协议转换应用**。每条线路 = 一个上游（SSH 隧道 / SOCKS5 / 直连 / 线路组）+ 一个独立的本机代理端口（**HTTP 与 SOCKS5 共用同一端口**，按首字节自动识别协议）+ 一块可选的独立**虚拟网卡**（全局代理）。可整体「全部启动」，也可单条启停；每条线路连上后显示其**公网出口 IP** 并可**测速**。
 
 > Go 网络核心 + Wails v2（Svelte + TypeScript）桌面前端。Windows 优先，架构跨平台。
 
@@ -13,17 +13,21 @@
 
 ## 功能
 
-- **多线路并行**：配置多个 SSH / SOCKS5 上游，每个映射到不同的本地 HTTP 代理端口；端口、虚拟网卡名/IP 互不冲突（保存时校验）。
-- **上游两种**：
+- **多线路并行**：配置多个上游，每个映射到不同的本地代理端口；端口、虚拟网卡名/IP 互不冲突（保存时校验）。
+- **上游三种**：
   - **SSH 隧道**：提供服务器 IP、账户、以及**密码或私钥（证书）**，通过 SSH 连接直接转发（等价 `ssh -D` 动态转发），服务器无需另装 SOCKS5。可选主机指纹 `SHA256` 校验防中间人。私钥支持 PEM 内容或本地文件路径，可带 passphrase。
   - **SOCKS5**：连接已有 SOCKS5 代理，可选用户名/密码（RFC 1929）。
+  - **直连**：不经远程服务器，把**本机自身的网络出口**发布为代理。配合下面的「出口网卡」，多网卡/多宽带机器可为每块网卡各建一条直连线路，同时对外输出多个走不同物理链路的代理。直连线路不可开启虚拟网卡（默认路由会把它自己的出站流量绕回网卡形成回环，配置校验会拦截）。
 - **线路组（加速/容灾）**：把多条已配置线路聚合成一条虚拟线路，三种策略——**故障转移**（按优先级顺序，失败自动切换并进入冷却）、**竞速**（每个连接并发拨号、最快者胜出）、**负载均衡**（连接轮转分配）。组本身也有独立代理端口/虚拟网卡。
 - **认证账户（凭据复用）**：在「设置 · 认证账户」里统一维护可复用的登录凭据（用户名 + 密码 / 证书），可指定一个**默认账户**。配置线路时下拉选用，同一把 SSH 密钥/密码配置一次即可被多条线路共享；改一处、多线路生效。密钥型账户可不设用户名，由各线路各自填写登录名。
-- **本地 HTTP 代理**：HTTPS **CONNECT** 隧道 + 普通 **HTTP** 转发；可选本地代理认证。
+- **本地代理：HTTP 与 SOCKS5 共用一个端口**：按连接首字节自动识别——`0x05` 交给 SOCKS5 服务端（RFC 1928，CONNECT），其余走 HTTP 代理（HTTPS **CONNECT** 隧道 + 普通 **HTTP** 转发）。无需额外端口配置，两种协议共用同一套本地认证与流量统计。
+- **上游出口网卡选择**（`upstream.localIP`）：多网卡机器可指定「连接上游」走哪块本地网卡（TCP 拨号与 SOCKS5 UDP ASSOCIATE 均绑定），默认按系统路由表自动选择。
+- **监听地址可配置**：每条线路可选「仅本机 / 局域网（`0.0.0.0`）/ 指定 IP」，对局域网开放时界面会提示开启本地认证。
 - **虚拟网卡 / 全局模式（Windows）**：为线路创建一块 TUN 虚拟网卡（Wintun + gVisor 用户态协议栈），把本机流量路由进去经上游转发，无需给每个程序单独设代理。每条线路有**独立的协议栈与 dialer**，多网卡可同时指向不同上游。路由接管可自动或手动。
 - **公网出口 IP 显示 + 测速**（下行 Mbps / 延迟），每线路独立。
 - **仪表盘**：配置概览、各线路网络状态与出口 IP，以及**可复制的本机代理地址**（点按钮复制，或选中后 Ctrl+C）。
 - **统计**：对运行中线路的流量、连接、实时吞吐做汇总——总量 KPI、各线路流量占比、上游类型分布、线路明细。
+- **详情统计（可开关，默认关闭）**：开启后按连接记录明细——时间、线路、协议、客户端、目标域名/端口/IP、URL、上下行字节、耗时与错误。记录仅存内存（上限 1000 条，满则汰旧），不落盘，退出即清空。含敏感浏览元数据，详见[安全说明](#安全说明)。
 - 实时状态 / 流量 / 连接数 / 运行时长 / 日志。
 - **配置导出 / 导入**：一键把全部线路导出为 JSON 备份文件，或从文件导入（导入后进入编辑态，核对/补全后再保存生效）。每条线路可加**备注**记录系统、已装服务、备用 IP 等信息。禁用的线路可作为「草稿」保存（无需先填凭据），方便当作服务器通讯录逐步补全。
 - **便携配置**：`config.json` 存放在 exe 同级目录，随程序移动。
@@ -39,9 +43,12 @@
 ```
 internal/
   core/            接口契约：Dialer / Upstream / PacketDialer / Connector / Events / State
+    mixed/         同端口协议分流：嗅探首字节，0x05 → SOCKS5，其余 → HTTP
     httpproxy/     本机 HTTP 代理（CONNECT 隧道 + 转发 + 认证）
+    socksproxy/    本机 SOCKS5 服务端（RFC 1928 CONNECT + RFC 1929 认证）
     upstream/      SSH / SOCKS5 / Direct / Group（故障转移·竞速·负载均衡）上游实现
     stats/         原子计数 + 活动连接注册表（优雅停用）
+    flowlog/       详情统计：逐连接明细的有界环形缓冲（可开关，仅内存）
     tunstack/      虚拟网卡：Wintun 设备 + gVisor 协议栈 + 路由配置（Windows）
   engine/          单线路生命周期（Engine）+ 多线路管理（Supervisor）
   config/          配置结构 / 校验 / 便携持久化 / v1→v2 迁移 / 凭据封装
@@ -52,14 +59,16 @@ frontend/          Svelte + TypeScript 界面
 cmd/mocksocks5/    测试用本地 SOCKS5 服务
 ```
 
-关键抽象 `core.Upstream` 只是一个具名、可探活的 `Dialer`；HTTP 代理与虚拟网卡的所有出站拨号都走它，因此各类上游（SSH / SOCKS5）与全局模式共用同一条路径。SSH 隧道通过 `direct-tcpip` 通道拨号，对代理层完全透明；会话型上游实现 `Connector`，启动时即建连并校验认证。
+**出站方向**：关键抽象 `core.Upstream` 只是一个具名、可探活的 `Dialer`；HTTP 代理、SOCKS5 服务端与虚拟网卡的所有出站拨号都走它，因此四类上游（SSH / SOCKS5 / 直连 / 线路组）与全局模式共用同一条路径。SSH 隧道通过 `direct-tcpip` 通道拨号，对代理层完全透明；会话型上游实现 `Connector`，启动时即建连并校验认证；线路组本身也实现 `Upstream`，所以「组」对上层与单条线路无差别。
+
+**入站方向**：每条线路只 `net.Listen` 一个端口，交给 `mixed.Listener` 包装。它嗅探每个连接的首字节后分流——`0x05`（SOCKS5 版本号，不可能是 HTTP 方法首字母）交给 `socksproxy`，其余通过 `Accept` 交给 `http.Server`。因此一个端口同时服务两种协议，且两侧复用同一份本地认证、流量统计与优雅停止逻辑。
 
 ## 构建与运行
 
 前置：**Go 1.25+**、**Node 20+**、[Wails CLI](https://wails.io/)、Windows 自带 WebView2。
 
 ```powershell
-go install github.com/wailsapp/wails/v2/cmd/wails@v2.6.0
+go install github.com/wailsapp/wails/v2/cmd/wails@v2.13.0
 
 wails dev            # 开发（热重载）
 wails build          # 产出 build/bin/SockNet.exe（当前架构）
@@ -85,7 +94,7 @@ wails build -platform windows/arm64   # ARM64（如 Snapdragon X / SQ 系列设�
 
 **前置条件（缺一不可）：**
 1. **以管理员身份运行** `SockNet.exe`（创建网卡 + 改路由）。
-2. exe 同级目录放 **`wintun.dll`**（amd64）——见 [`third_party/wintun/README.md`](third_party/wintun/README.md)。
+2. exe 同级目录放 **`wintun.dll`**，且**架构必须与 exe 一致**（amd64 exe 配 amd64 DLL，arm64 配 arm64；发布包已内置对应版本）——见 [`third_party/wintun/README.md`](third_party/wintun/README.md)。
 
 - **自动接管路由**（默认）：分配网卡 IP/DNS，加旁路路由排除上游服务器（防回环），再用 `0.0.0.0/1`+`128.0.0.0/1` 把默认路由指向网卡；停止即恢复。
 - **手动模式**：只建网卡与协议栈，**不执行任何 netsh / PowerShell / route**，把要执行的命令显示在「路由步骤」里由你手动执行。
@@ -93,20 +102,36 @@ wails build -platform windows/arm64   # ARM64（如 Snapdragon X / SQ 系列设�
 
 ## 配置文件
 
-`config.json` 位于 **exe 同级目录**（便携）。结构为 `{ version, instances[], logLevel, encryptCredentials }`，每个 instance 含 `note / upstream / listen / tun`。**该文件可能含 SSH 私钥/密码，已在 `.gitignore` 中排除，切勿提交或分享。**
+`config.json` 位于 **exe 同级目录**（便携）。顶层为 `{ version, instances[], logLevel, credentials[], defaultCredentialId, encryptCredentials, detailStats }`，每个 instance 含 `note / upstream / listen / tun`。**该文件可能含 SSH 私钥/密码，已在 `.gitignore` 中排除，切勿提交或分享。**
 
-顶层还含 `credentials`（认证账户库）与 `defaultCredentialId`；线路的 `upstream.credentialId` 引用某个账户。
+常用字段：
 
-**导出 / 导入**：顶栏「导出」把当前配置写成 JSON 文件（含明文凭据，是完整备份，请妥善保管）；「导入」从 JSON 文件读入并载入编辑态，核对后点「保存」生效。格式示例见 [`examples/config.example.json`](examples/config.example.json)（含 SSH / SOCKS5 / 线路组，及一个被引用的认证账户）。
+| 字段 | 说明 |
+|---|---|
+| `upstream.type` | `ssh` / `socks5` / `direct` / `group` |
+| `upstream.localIP` | 连接上游时绑定的本地网卡 IP；空 = 自动（按系统路由表） |
+| `upstream.memberIds` + `strategy` | 线路组成员与策略（`failover` / `race` / `roundrobin`） |
+| `upstream.credentialId` | 引用 `credentials[]` 中的认证账户 |
+| `listen.host` | `127.0.0.1`（仅本机）/ `0.0.0.0`（局域网）/ 指定网卡 IP |
+| `listen.auth` | 本地代理认证；`null` = 关闭。HTTP 与 SOCKS5 共用 |
+| `detailStats` | 详情统计开关，默认 `false`（顶层，全局生效） |
+
+**导出 / 导入**：顶栏「导出」把当前配置写成 JSON 文件（含明文凭据，是完整备份，请妥善保管）；「导入」从 JSON 文件读入并载入编辑态，核对后点「保存」生效。格式示例见 [`examples/config.example.json`](examples/config.example.json)（含 SSH / SOCKS5 / 直连 / 线路组四种上游、局域网监听 + 本地认证，及一个被引用的认证账户；该文件有单测保证与当前 schema 一致）。
 
 ## 测试脚本
 
-`test-proxies.ps1`（置于 exe 同级目录）读取 `config.json`，逐条通过本地 HTTP 代理测试出口公网 IP 与延迟：
+[`scripts/test-proxies.ps1`](scripts/test-proxies.ps1) 读取同目录的 `config.json`，逐条通过本地 HTTP 代理测试出口公网 IP 与延迟。**把它复制到 exe 同级目录**（与 `config.json` 一起）再运行：
 
 ```powershell
+Copy-Item scripts\test-proxies.ps1 build\bin\
+
+cd build\bin
 .\test-proxies.ps1          # 出口 IP + 延迟
 .\test-proxies.ps1 -Speed   # 额外测下行 Mbps
+.\test-proxies.ps1 -Timeout 30
 ```
+
+依赖 Windows 自带的 `curl.exe`。脚本会遍历配置里的**每条**线路（含未启用的），未启动的线路会显示「失败」，属正常。
 
 ## 安全说明
 
@@ -130,6 +155,8 @@ wails build -platform windows/arm64   # ARM64（如 Snapdragon X / SQ 系列设�
 - [x] 本地代理同端口支持 SOCKS5（CONNECT，与 HTTP 共用端口/认证）
 - [x] 上游出口网卡选择（多网卡机器指定连接上游走哪块网卡）
 - [x] 直连线路：本机网络（按网卡）直接输出为 HTTP/SOCKS5 代理
+- [x] Windows ARM64 原生发布包
+- [x] 详情统计：逐连接目标 / URL / 字节明细（可开关，默认关闭）
 
 ## 更新日志
 

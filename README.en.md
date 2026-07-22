@@ -6,7 +6,8 @@ English | [中文](README.md)
 [![Release](https://img.shields.io/github/v/release/chinadongnet/SockNet?sort=semver)](https://github.com/chinadongnet/SockNet/releases/latest)
 
 A GUI **multi-line network protocol converter**. Each *line* = one upstream
-(SSH tunnel / SOCKS5) + its own local **HTTP proxy** port + an optional,
+(SSH tunnel / SOCKS5 / direct / group) + its own local proxy port (**HTTP and
+SOCKS5 share the same port**, auto-detected from the first byte) + an optional,
 dedicated **virtual NIC** (global proxy). Start everything at once or toggle
 lines individually; once a line is up it shows its **public exit IP** and can be
 **speed-tested**.
@@ -18,10 +19,10 @@ lines individually; once a line is up it shows its **public exit IP** and can be
 
 ## Features
 
-- **Multiple lines in parallel** — configure several SSH / SOCKS5 upstreams,
-  each mapped to a different local HTTP proxy port. Ports and virtual-NIC
-  names/addresses are validated for uniqueness on save.
-- **Two upstream kinds**:
+- **Multiple lines in parallel** — configure several upstreams, each mapped to a
+  different local proxy port. Ports and virtual-NIC names/addresses are validated
+  for uniqueness on save.
+- **Three upstream kinds**:
   - **SSH tunnel** — give a server IP, account, and a **password or private key
     (certificate)**; SockNet dials targets through the SSH connection (like
     `ssh -D`), so the server needs no SOCKS5 daemon. Optional `SHA256` host-key
@@ -29,6 +30,12 @@ lines individually; once a line is up it shows its **public exit IP** and can be
     optional passphrase.
   - **SOCKS5** — connect to an existing SOCKS5 proxy, optional user/pass
     (RFC 1929).
+  - **Direct** — no remote server at all: publish **this machine's own network
+    egress** as a proxy. Combined with the egress-NIC setting below, a multi-homed
+    host can run one direct line per NIC and expose several proxies that each
+    leave over a different physical link. A direct line cannot enable the virtual
+    NIC (the default route would loop its own outbound traffic back into the
+    adapter; validation rejects it).
 - **Line groups (acceleration / resilience)** — aggregate several configured
   lines into one virtual line with three strategies: **failover** (priority
   order with automatic switchover and cooldown), **race** (dial members
@@ -40,8 +47,17 @@ lines individually; once a line is up it shows its **public exit IP** and can be
   configuring a line, so the same SSH key/password is set once and shared across
   many lines — edit it in one place, all lines follow. A key-only account can
   omit the username so each line supplies its own login name.
-- **Local HTTP proxy** — HTTPS **CONNECT** tunneling + plain **HTTP**
-  forwarding; optional local proxy authentication.
+- **Local proxy: HTTP and SOCKS5 on one port** — the first byte of each
+  connection selects the protocol: `0x05` goes to the SOCKS5 server (RFC 1928
+  CONNECT), anything else to the HTTP proxy (HTTPS **CONNECT** tunneling + plain
+  **HTTP** forwarding). No extra port to configure; both protocols share the same
+  local authentication and byte accounting.
+- **Upstream egress NIC** (`upstream.localIP`) — on a multi-homed host, pin which
+  local interface is used to reach the upstream (both TCP dials and SOCKS5 UDP
+  ASSOCIATE bind to it). Default is automatic, per the system routing table.
+- **Configurable listen address** — each line binds to local-only, LAN
+  (`0.0.0.0`), or a specific interface IP; the UI prompts you to enable local
+  auth when you expose it to the LAN.
 - **Virtual NIC / global mode (Windows)** — create a TUN adapter (Wintun + a
   gVisor userspace netstack) and route the machine's traffic through the
   upstream, so you don't configure a proxy per app. Each line gets its **own**
@@ -52,6 +68,11 @@ lines individually; once a line is up it shows its **public exit IP** and can be
   **copyable local proxy addresses** (copy button, or select + Ctrl+C).
 - **Statistics** — live aggregates over running lines: total-traffic KPIs,
   per-line traffic share, upstream-type distribution, and a per-line breakdown.
+- **Detail statistics (opt-in, off by default)** — records one row per
+  connection: time, line, protocol, client, target host/port/IP, URL, bytes
+  up/down, duration and errors. Records live in memory only (1000-entry ring,
+  oldest evicted), are never written to disk, and are discarded on exit. They are
+  sensitive browsing metadata — see [Security notes](#security-notes).
 - Live state / traffic / connection count / uptime / logs.
 - **Config export / import** — export all lines to a JSON backup in one click, or
   import from a file (imported lines load into the editor for review/completion
@@ -75,9 +96,12 @@ Only `main.go` and `internal/app` are Wails-aware.
 ```
 internal/
   core/            Contracts: Dialer / Upstream / PacketDialer / Connector / Events / State
+    mixed/         One-port protocol split: sniff first byte, 0x05 → SOCKS5, else HTTP
     httpproxy/     Local HTTP proxy (CONNECT tunnel + forward + auth)
+    socksproxy/    Local SOCKS5 server (RFC 1928 CONNECT + RFC 1929 auth)
     upstream/      SSH / SOCKS5 / Direct / Group (failover·race·round-robin) upstreams
     stats/         Atomic counters + active-connection registry (graceful stop)
+    flowlog/       Detail statistics: bounded per-connection ring (opt-in, memory only)
     tunstack/      Virtual NIC: Wintun device + gVisor netstack + route config (Windows)
   engine/          Single-line lifecycle (Engine) + multi-line management (Supervisor)
   config/          Config schema / validation / portable persistence / credential sealing
@@ -88,11 +112,20 @@ frontend/          Svelte + TypeScript UI
 cmd/mocksocks5/    Test-only local SOCKS5 server
 ```
 
-The key abstraction `core.Upstream` is just a named, health-checkable `Dialer`;
-all outbound dials from the HTTP proxy and the virtual NIC go through it, so SSH
-and SOCKS5 upstreams share a single path. The SSH tunnel dials via a
-`direct-tcpip` channel, fully transparent to the proxy layer; session-based
-upstreams implement `Connector` so authentication is validated at start.
+**Outbound.** The key abstraction `core.Upstream` is just a named,
+health-checkable `Dialer`; all outbound dials from the HTTP proxy, the SOCKS5
+server and the virtual NIC go through it, so all four upstream kinds (SSH /
+SOCKS5 / direct / group) share a single path with global mode. The SSH tunnel
+dials via a `direct-tcpip` channel, fully transparent to the proxy layer;
+session-based upstreams implement `Connector` so authentication is validated at
+start. A group itself implements `Upstream`, so callers cannot tell a group from
+a single line.
+
+**Inbound.** A line binds exactly one port and wraps it in `mixed.Listener`,
+which sniffs each connection's first byte and splits: `0x05` (the SOCKS5 version
+byte, never the first byte of an HTTP method) goes to `socksproxy`, everything
+else surfaces through `Accept` to `http.Server`. One port therefore serves both
+protocols, sharing the same local auth, byte accounting and graceful shutdown.
 
 ## Build & run
 
@@ -100,7 +133,7 @@ Prerequisites: **Go 1.25+**, **Node 20+**, the [Wails CLI](https://wails.io/),
 and the WebView2 runtime (bundled with Windows 11).
 
 ```powershell
-go install github.com/wailsapp/wails/v2/cmd/wails@v2.6.0
+go install github.com/wailsapp/wails/v2/cmd/wails@v2.13.0
 
 wails dev            # hot-reload development
 wails build          # produces build/bin/SockNet.exe (host architecture)
@@ -139,7 +172,9 @@ wails build -platform windows/arm64   # ARM64 (e.g. Snapdragon X / SQ devices)
 **Requirements (both needed):**
 1. Run `SockNet.exe` **as Administrator** (to create the adapter and change
    routes).
-2. Put **`wintun.dll`** (amd64) next to the exe — see
+2. Put **`wintun.dll`** next to the exe, **matching the exe's architecture**
+   (amd64 exe needs the amd64 DLL, arm64 needs arm64; release zips bundle the
+   right one) — see
    [`third_party/wintun/README.md`](third_party/wintun/README.md).
 
 - **Automatic route takeover** (default): assigns the adapter IP/DNS, adds a
@@ -156,29 +191,50 @@ wails build -platform windows/arm64   # ARM64 (e.g. Snapdragon X / SQ devices)
 
 ## Configuration file
 
-`config.json` lives **next to the exe** (portable). Its shape is
-`{ version, instances[], logLevel, encryptCredentials }`, where each instance
-holds `note / upstream / listen / tun`. **It may contain SSH private
-keys/passwords; it is excluded by `.gitignore` — never commit or share it.**
+`config.json` lives **next to the exe** (portable). The root is
+`{ version, instances[], logLevel, credentials[], defaultCredentialId,
+encryptCredentials, detailStats }`, where each instance holds
+`note / upstream / listen / tun`. **It may contain SSH private keys/passwords;
+it is excluded by `.gitignore` — never commit or share it.**
 
-The root also holds `credentials` (the auth-account library) and
-`defaultCredentialId`; a line's `upstream.credentialId` references one account.
+Common fields:
+
+| Field | Meaning |
+|---|---|
+| `upstream.type` | `ssh` / `socks5` / `direct` / `group` |
+| `upstream.localIP` | Local NIC address to bind when reaching the upstream; empty = automatic |
+| `upstream.memberIds` + `strategy` | Group members and strategy (`failover` / `race` / `roundrobin`) |
+| `upstream.credentialId` | References an account in `credentials[]` |
+| `listen.host` | `127.0.0.1` (local only) / `0.0.0.0` (LAN) / a specific interface IP |
+| `listen.auth` | Local proxy auth; `null` = off. Shared by HTTP and SOCKS5 |
+| `detailStats` | Detail-statistics switch, default `false` (root-level, global) |
 
 **Export / import**: the "导出" (Export) button in the top bar writes the current
 config to a JSON file (with plaintext credentials — a full backup, keep it
 safe); "导入" (Import) reads a JSON file into the editor for review before you
 save. See [`examples/config.example.json`](examples/config.example.json) for the
-format (SSH / SOCKS5 / line-group plus a referenced auth account).
+format — all four upstream kinds (SSH / SOCKS5 / direct / line-group), a
+LAN-bound listener with local auth, and a referenced auth account. A unit test
+keeps that file in sync with the current schema.
 
 ## Test script
 
-`test-proxies.ps1` (placed next to the exe) reads `config.json` and tests each
-local HTTP proxy for exit IP and latency:
+[`scripts/test-proxies.ps1`](scripts/test-proxies.ps1) reads the `config.json`
+sitting beside it and tests each local HTTP proxy for exit IP and latency.
+**Copy it next to the exe** (alongside `config.json`) before running:
 
 ```powershell
+Copy-Item scripts\test-proxies.ps1 build\bin\
+
+cd build\bin
 .\test-proxies.ps1          # exit IP + latency
 .\test-proxies.ps1 -Speed   # also measure download Mbps
+.\test-proxies.ps1 -Timeout 30
 ```
+
+It uses the `curl.exe` bundled with Windows. The script walks **every** line in
+the config (including disabled ones), so lines that aren't running will report
+"失败" (failed) — that is expected.
 
 ## Security notes
 
@@ -218,6 +274,8 @@ local HTTP proxy for exit IP and latency:
 - [x] Local SOCKS5 proxy on the same port (CONNECT, shares HTTP's port/auth)
 - [x] Upstream egress NIC selection (multi-homed hosts pick the outbound interface)
 - [x] Direct lines: publish the local network (per NIC) as HTTP/SOCKS5 proxies
+- [x] Native Windows ARM64 release package
+- [x] Detail statistics: per-connection target / URL / byte log (opt-in, off by default)
 
 ## Changelog
 
