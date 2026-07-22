@@ -4,6 +4,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"strconv"
 	"sync"
 
 	"github.com/chinadong/socknet/internal/core/stats"
@@ -25,12 +26,19 @@ func (s *Server) handleConnect(w http.ResponseWriter, r *http.Request) {
 		target = net.JoinHostPort(target, "443")
 	}
 
+	host, portStr, _ := net.SplitHostPort(target)
+	port, _ := strconv.Atoi(portStr)
+	entry := s.detail.Begin(s.line, "CONNECT", clientAddr(r), host, port)
+	defer entry.End()
+
 	upConn, err := s.dial(r.Context(), target)
 	if err != nil {
+		entry.Fail(err)
 		http.Error(w, "Bad Gateway", http.StatusBadGateway)
 		s.log.Warn("CONNECT " + target + " failed: " + err.Error())
 		return
 	}
+	entry.SetIP(s.targetIP(host, upConn))
 
 	hj, ok := w.(http.Hijacker)
 	if !ok {
@@ -54,8 +62,8 @@ func (s *Server) handleConnect(w http.ResponseWriter, r *http.Request) {
 
 	// Track both ends so graceful stop can force them closed, and count bytes:
 	// reads from the client are "up", reads from the upstream are "down".
-	client := stats.WrapConn(clientConn, s.stats, stats.DirUp)
-	up := stats.WrapConn(upConn, s.stats, stats.DirDown)
+	client := stats.WrapConnCounted(clientConn, s.stats, stats.DirUp, entry.Up())
+	up := stats.WrapConnCounted(upConn, s.stats, stats.DirDown, entry.Down())
 
 	_, untrackClient := s.stats.Track(client)
 	defer untrackClient()
@@ -84,6 +92,29 @@ func (s *Server) pipe(a, b *stats.Conn) {
 	wg.Wait()
 	_ = a.Close()
 	_ = b.Close()
+}
+
+// clientAddr reports the requesting client's address for the detail log.
+func clientAddr(r *http.Request) string { return r.RemoteAddr }
+
+// targetIP returns the destination IP for the detail log, or "" when it is not
+// known locally. It is known only when the requested host is already an IP
+// literal, or when a direct upstream resolved and dialed it here — through a
+// SOCKS5/SSH tunnel the connection's remote address is the tunnel endpoint, not
+// the destination, so reporting it would be wrong.
+func (s *Server) targetIP(host string, upConn net.Conn) string {
+	if net.ParseIP(host) != nil {
+		return host
+	}
+	if !s.directIP || upConn == nil {
+		return ""
+	}
+	if ra := upConn.RemoteAddr(); ra != nil {
+		if h, _, err := net.SplitHostPort(ra.String()); err == nil {
+			return h
+		}
+	}
+	return ""
 }
 
 func copyBuf(dst io.Writer, src io.Reader) {

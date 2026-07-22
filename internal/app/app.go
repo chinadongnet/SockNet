@@ -16,6 +16,7 @@ import (
 
 	"github.com/chinadong/socknet/internal/config"
 	"github.com/chinadong/socknet/internal/core"
+	"github.com/chinadong/socknet/internal/core/flowlog"
 	"github.com/chinadong/socknet/internal/core/tunstack"
 	"github.com/chinadong/socknet/internal/engine"
 	"github.com/chinadong/socknet/internal/logging"
@@ -53,6 +54,7 @@ func (a *App) Startup(ctx context.Context) {
 	a.events.bind(ctx)
 	if cfg, err := a.store.Load(); err == nil {
 		a.supervisor.SetConfig(cfg)
+		a.supervisor.DetailLog().SetEnabled(cfg.DetailStats)
 	}
 	a.log.Info("SockNet ready")
 }
@@ -78,8 +80,43 @@ func (a *App) SaveConfig(cfg config.Config) error {
 		return err
 	}
 	a.supervisor.SetConfig(cfg)
+	a.supervisor.DetailLog().SetEnabled(cfg.DetailStats)
 	return nil
 }
+
+// SetDetailStats toggles the per-connection detail log and persists the choice.
+// Turning it off stops recording but keeps what was already collected; the UI
+// offers ClearDetailStats to discard it.
+func (a *App) SetDetailStats(on bool) error {
+	cfg, err := a.store.Load()
+	if err != nil {
+		return err
+	}
+	cfg.DetailStats = on
+	if err := a.store.Save(cfg); err != nil {
+		return err
+	}
+	a.supervisor.DetailLog().SetEnabled(on)
+	if on {
+		a.log.Info("detail statistics enabled (records destination hosts/URLs in memory)")
+	} else {
+		a.log.Info("detail statistics disabled")
+	}
+	return nil
+}
+
+// GetDetailStats returns up to limit detail records, newest first. It returns an
+// empty slice (never nil) so the frontend always gets a JSON array.
+func (a *App) GetDetailStats(limit int) []flowlog.Record {
+	recs := a.supervisor.DetailLog().Records(limit)
+	if recs == nil {
+		return []flowlog.Record{}
+	}
+	return recs
+}
+
+// ClearDetailStats discards every collected detail record.
+func (a *App) ClearDetailStats() { a.supervisor.DetailLog().Clear() }
 
 // StartAll starts every enabled instance from the saved config.
 func (a *App) StartAll() error {

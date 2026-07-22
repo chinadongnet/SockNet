@@ -1,8 +1,9 @@
 <script lang="ts">
   import { onDestroy } from "svelte";
-  import type { Config, InstanceStatus } from "./types";
+  import type { Config, InstanceStatus, FlowRecord } from "./types";
   import { statuses } from "./stores";
   import { bytes, rate, uptime } from "./format";
+  import { setDetailStats, getDetailStats, clearDetailStats } from "./api";
 
   export let config: Config;
 
@@ -61,6 +62,72 @@
 
   function pct(v: number, max: number): number { return max > 0 ? Math.round((v / max) * 100) : 0; }
   const badge: Record<string, string> = { running: "运行中", starting: "启动中", stopping: "停止中", error: "错误", stopped: "已停止" };
+
+  // ---- 详情统计（逐连接明细，默认关闭）----
+  // 打开后后端才开始记录；记录只存在内存环形缓冲（上限 1000 条，满则汰旧），
+  // 不落盘，退出即清空。
+  let detailOn = !!config.detailStats;
+  let detailErr = "";
+  let records: FlowRecord[] = [];
+  let detailTimer: ReturnType<typeof setInterval> | undefined;
+  let filter = "";
+
+  const DETAIL_LIMIT = 300; // 界面最多渲染的条数
+
+  async function refreshDetail() {
+    try {
+      records = await getDetailStats(DETAIL_LIMIT);
+      detailErr = "";
+    } catch (e) {
+      detailErr = String(e);
+    }
+  }
+  function startPolling() {
+    stopPolling();
+    refreshDetail();
+    detailTimer = setInterval(refreshDetail, 1000);
+  }
+  function stopPolling() {
+    if (detailTimer) { clearInterval(detailTimer); detailTimer = undefined; }
+  }
+  async function toggleDetail(on: boolean) {
+    detailOn = on;
+    try {
+      await setDetailStats(on);
+      detailErr = "";
+      config.detailStats = on;
+      if (on) startPolling(); else stopPolling();
+    } catch (e) {
+      detailErr = String(e);
+      detailOn = !on; // 后端未接受，回滚开关
+    }
+  }
+  async function onClearDetail() {
+    try { await clearDetailStats(); await refreshDetail(); }
+    catch (e) { detailErr = String(e); }
+  }
+  if (detailOn) startPolling();
+  onDestroy(stopPolling);
+
+  $: shown = filter.trim()
+    ? records.filter((r) => {
+        const q = filter.trim().toLowerCase();
+        return r.host.toLowerCase().includes(q) || (r.url ?? "").toLowerCase().includes(q)
+          || r.line.toLowerCase().includes(q) || r.ip.includes(q);
+      })
+    : records;
+
+  function dur(ms: number): string {
+    if (ms < 1000) return `${ms} ms`;
+    const s = ms / 1000;
+    if (s < 60) return `${s.toFixed(1)} s`;
+    const m = Math.floor(s / 60);
+    return `${m}m ${Math.round(s % 60)}s`;
+  }
+  function hhmmss(iso: string): string {
+    const d = new Date(iso);
+    return Number.isNaN(d.getTime()) ? "—" : d.toLocaleTimeString();
+  }
 </script>
 
 <div class="stats">
@@ -128,6 +195,64 @@
       {/each}
     </div>
   </section>
+
+  <!-- 详情统计（可开关） -->
+  <section class="card">
+    <div class="chead">
+      <h3>详情统计</h3>
+      <label class="sw">
+        <input type="checkbox" checked={detailOn} on:change={(e) => toggleDetail(e.currentTarget.checked)} />
+        <span>{detailOn ? "已开启" : "已关闭"}</span>
+      </label>
+    </div>
+
+    <p class="note">
+      开启后按连接记录<strong>目标地址、端口、IP、URL、上下行字节</strong>等明细。记录含访问的域名/URL，属敏感信息；
+      仅保存在内存（上限 {1000} 条，满则汰旧），<strong>不写入磁盘</strong>，退出即清空。
+    </p>
+
+    {#if detailErr}<div class="err">{detailErr}</div>{/if}
+
+    {#if detailOn}
+      <div class="dtools">
+        <input class="finput" placeholder="过滤：域名 / URL / IP / 线路" bind:value={filter} />
+        <span class="hint">{shown.length} / {records.length} 条</span>
+        <button class="btn" on:click={onClearDetail}>清空</button>
+      </div>
+
+      {#if records.length === 0}
+        <div class="empty-row">还没有记录。产生代理流量后这里会实时出现连接明细。</div>
+      {:else if shown.length === 0}
+        <div class="empty-row">没有匹配「{filter}」的记录。</div>
+      {:else}
+        <div class="dwrap">
+          <div class="dtbl">
+            <div class="dtr dth">
+              <span>时间</span><span>线路</span><span>协议</span><span>目标</span><span>端口</span>
+              <span>IP</span><span>URL</span><span>↑</span><span>↓</span><span>耗时</span>
+            </div>
+            {#each shown as r (r.id)}
+              <div class="dtr" class:active={r.active}>
+                <span class="mono dim2">{hhmmss(r.start)}</span>
+                <span class="c-name">{r.line}</span>
+                <span class="proto">{r.proto}</span>
+                <span class="mono trunc" title={r.host}>{r.host}</span>
+                <span class="mono">{r.port}</span>
+                <span class="mono trunc" title={r.ip || "本地不可知（由上游解析）"}>{r.ip || "—"}</span>
+                <span class="mono trunc" title={r.url || (r.proto === "CONNECT" ? "CONNECT 隧道内容已加密" : "")}>
+                  {r.url ? `${r.method ?? ""} ${r.url}`.trim() : "—"}{#if r.status}<span class="dim"> · {r.status}</span>{/if}
+                </span>
+                <span class="mono">{bytes(r.bytesUp)}</span>
+                <span class="mono">{bytes(r.bytesDown)}</span>
+                <span class="mono dim2">{r.active ? "进行中" : dur(r.durationMs)}</span>
+              </div>
+              {#if r.err}<div class="drow-err">✕ {r.err}</div>{/if}
+            {/each}
+          </div>
+        </div>
+      {/if}
+    {/if}
+  </section>
 </div>
 
 <style>
@@ -162,4 +287,27 @@
   .tr.th { color: var(--faint); font-size: 10.5px; text-transform: uppercase; letter-spacing: 0.03em; border-top: none; }
   .c-name { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .dim2 { color: var(--muted); }
+
+  /* 详情统计 */
+  .sw { display: inline-flex; align-items: center; gap: 7px; font-size: 12px; color: var(--muted); cursor: pointer; user-select: none; }
+  .sw input { cursor: pointer; }
+  .note { font-size: 11.5px; color: var(--muted); margin: 0 0 10px; line-height: 1.6; }
+  .note strong { color: var(--text); font-weight: 600; }
+  .err { font-size: 12px; color: var(--red, #d33); margin-bottom: 8px; }
+
+  .dtools { display: flex; align-items: center; gap: 10px; margin-bottom: 10px; }
+  .finput { flex: 1; min-width: 0; font-size: 12px; padding: 5px 9px; border: 1px solid var(--border); border-radius: 7px; background: var(--input); color: var(--text); }
+  .finput:focus { outline: none; border-color: var(--accent); }
+  .btn { font-size: 11.5px; padding: 5px 11px; border: 1px solid var(--border); border-radius: 7px; background: var(--card); color: var(--text); cursor: pointer; }
+  .btn:hover { border-color: var(--border-strong); }
+
+  /* 明细列多，横向可滚动，避免撑破页面 */
+  .dwrap { overflow-x: auto; }
+  .dtbl { display: flex; flex-direction: column; font-size: 11.5px; min-width: 900px; }
+  .dtr { display: grid; grid-template-columns: 74px 90px 62px 1.5fr 52px 110px 2fr 74px 74px 70px; gap: 8px; align-items: center; padding: 6px 0; border-top: 1px solid var(--border); }
+  .dtr.dth { color: var(--faint); font-size: 10.5px; text-transform: uppercase; letter-spacing: 0.03em; border-top: none; }
+  .dtr.active { background: color-mix(in srgb, var(--accent) 7%, transparent); }
+  .proto { font-size: 10.5px; font-weight: 600; color: var(--muted); }
+  .trunc { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .drow-err { font-size: 11px; color: var(--red, #d33); padding: 0 0 6px 82px; }
 </style>

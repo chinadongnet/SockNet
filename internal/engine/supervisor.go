@@ -9,6 +9,7 @@ import (
 
 	"github.com/chinadong/socknet/internal/config"
 	"github.com/chinadong/socknet/internal/core"
+	"github.com/chinadong/socknet/internal/core/flowlog"
 	"github.com/chinadong/socknet/internal/logging"
 )
 
@@ -29,8 +30,9 @@ type InstanceStatus struct {
 // Supervisor manages one Engine per configured instance and emits an aggregated
 // status snapshot on a ticker so the UI can render all instances at once.
 type Supervisor struct {
-	ring *logging.Ring
-	emit func([]InstanceStatus)
+	ring   *logging.Ring
+	emit   func([]InstanceStatus)
+	detail *flowlog.Recorder // shared per-connection detail log (opt-in)
 
 	mu      sync.Mutex
 	order   []string                   // instance IDs in config order
@@ -48,6 +50,7 @@ func NewSupervisor(ring *logging.Ring, emit func([]InstanceStatus)) *Supervisor 
 	s := &Supervisor{
 		ring:    ring,
 		emit:    emit,
+		detail:  flowlog.New(),
 		insts:   map[string]config.Instance{},
 		engines: map[string]*Engine{},
 		stop:    make(chan struct{}),
@@ -55,6 +58,10 @@ func NewSupervisor(ring *logging.Ring, emit func([]InstanceStatus)) *Supervisor 
 	go s.tick()
 	return s
 }
+
+// DetailLog returns the shared per-connection detail recorder, which the app
+// layer exposes to the UI (enable/disable, read, clear).
+func (s *Supervisor) DetailLog() *flowlog.Recorder { return s.detail }
 
 // SetConfig remembers the instance definitions so Status can list them even when
 // stopped. It does not start/stop anything.
@@ -77,6 +84,7 @@ func (s *Supervisor) StartInstance(inst config.Instance) error {
 	eng := s.engines[inst.ID]
 	if eng == nil || eng.State() == core.StateStopped || eng.State() == core.StateError {
 		eng = New(core.NopEvents{}, s.ring.Prefixed("["+displayName(inst)+"] "))
+		eng.SetDetailRecorder(s.detail)
 		s.engines[inst.ID] = eng
 	}
 	s.insts[inst.ID] = inst

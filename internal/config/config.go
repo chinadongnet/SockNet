@@ -43,6 +43,12 @@ type Config struct {
 	// save, leaving only placeholders on disk. Ignored on unsupported platforms.
 	EncryptCredentials bool `json:"encryptCredentials,omitempty"`
 
+	// DetailStats turns on the Stats page's per-connection detail log (target
+	// host/port, IP when known locally, URL, and per-connection byte counts).
+	// Off by default: those records are sensitive browsing metadata. They are
+	// kept only in a bounded in-memory ring and never written to disk.
+	DetailStats bool `json:"detailStats,omitempty"`
+
 	// VaultNamespace scopes this config's credential-vault entries so two
 	// portable copies/profiles never collide or prune each other's secrets. It
 	// is generated once when encryption is first enabled and travels in the file

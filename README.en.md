@@ -193,6 +193,10 @@ local HTTP proxy for exit IP and latency:
 - The local proxy binds to `127.0.0.1` by default; each line's "listen address"
   setting can switch it to LAN (`0.0.0.0`) or a specific interface IP — enable
   local proxy auth when exposing it.
+- **Detail statistics are off by default.** Enabling them records the hostnames
+  and URLs you visit — sensitive browsing metadata. Records stay in memory only
+  (1000-entry ring), are never written to disk, are discarded on exit, and can be
+  cleared from the Stats page at any time.
 - SSH host keys are not verified by default (a warning is logged); provide a
   `SHA256:` fingerprint to prevent MITM.
 

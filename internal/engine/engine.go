@@ -15,6 +15,7 @@ import (
 
 	"github.com/chinadong/socknet/internal/config"
 	"github.com/chinadong/socknet/internal/core"
+	"github.com/chinadong/socknet/internal/core/flowlog"
 	"github.com/chinadong/socknet/internal/core/httpproxy"
 	"github.com/chinadong/socknet/internal/core/mixed"
 	"github.com/chinadong/socknet/internal/core/socksproxy"
@@ -42,6 +43,9 @@ type Engine struct {
 	log    Logger
 
 	tun *tunstack.Manager
+	// detail is the shared, optional per-connection detail recorder. nil (or
+	// disabled) means the proxies record nothing.
+	detail *flowlog.Recorder
 
 	mu        sync.Mutex
 	state     core.State
@@ -69,6 +73,9 @@ func New(events core.Events, log Logger) *Engine {
 	}
 	return &Engine{events: events, log: log, state: core.StateStopped, tun: tunstack.New(log)}
 }
+
+// SetDetailRecorder attaches the shared detail-log recorder. Call before Start.
+func (e *Engine) SetDetailRecorder(r *flowlog.Recorder) { e.detail = r }
 
 // State returns the current lifecycle state.
 func (e *Engine) State() core.State {
@@ -222,6 +229,16 @@ func (e *Engine) Start(inst config.Instance) error {
 	// One port, two protocols: SOCKS5 connections (first byte 0x05) are split
 	// off to the SOCKS5 handler; everything else reaches the HTTP server.
 	socks := socksproxy.New(up, st, e.log, inst.Listen.Auth)
+
+	// Per-connection detail log. Only a direct line dials the destination from
+	// this machine, so only there is the dialed remote address the real target.
+	line := inst.Name
+	if line == "" {
+		line = inst.ID
+	}
+	directIP := inst.Upstream.Type == config.UpstreamDirect
+	prx.SetDetail(e.detail, line, directIP)
+	socks.SetDetail(e.detail, line, directIP)
 	ml := mixed.Wrap(ln, socks.Handle)
 
 	_, cancel := context.WithCancel(context.Background())

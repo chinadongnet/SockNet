@@ -3,6 +3,8 @@ package httpproxy
 import (
 	"io"
 	"net/http"
+	"net/url"
+	"strconv"
 )
 
 // hopHeaders are hop-by-hop headers that must not be forwarded end-to-end.
@@ -27,17 +29,28 @@ func (s *Server) handleForward(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	host, port := hostPort(r.URL)
+	entry := s.detail.Begin(s.line, "HTTP", clientAddr(r), host, port)
+	defer entry.End()
+	entry.SetRequest(r.Method, r.URL.String())
+	entry.SetIP(s.targetIP(host, nil))
+	if r.ContentLength > 0 {
+		entry.AddUp(r.ContentLength)
+	}
+
 	outReq := r.Clone(r.Context())
 	outReq.RequestURI = "" // must be empty for client requests
 	removeHopHeaders(outReq.Header)
 
 	resp, err := s.transport.RoundTrip(outReq)
 	if err != nil {
+		entry.Fail(err)
 		http.Error(w, "Bad Gateway", http.StatusBadGateway)
 		s.log.Warn(r.Method + " " + r.URL.String() + " failed: " + err.Error())
 		return
 	}
 	defer resp.Body.Close()
+	entry.SetStatus(resp.StatusCode)
 
 	removeHopHeaders(resp.Header)
 	copyHeader(w.Header(), resp.Header)
@@ -47,7 +60,22 @@ func (s *Server) handleForward(w http.ResponseWriter, r *http.Request) {
 	defer bufPool.Put(bp)
 	n, _ := io.CopyBuffer(w, resp.Body, *bp)
 	s.stats.AddDown(n)
+	entry.AddDown(n)
 	s.log.Info(r.Method + " " + r.URL.String() + " -> " + resp.Status)
+}
+
+// hostPort splits a proxied absolute URL into host and port, defaulting the port
+// from the scheme when the URL omits it.
+func hostPort(u *url.URL) (string, int) {
+	host, portStr := u.Hostname(), u.Port()
+	if portStr == "" {
+		if u.Scheme == "https" {
+			return host, 443
+		}
+		return host, 80
+	}
+	p, _ := strconv.Atoi(portStr)
+	return host, p
 }
 
 func removeHopHeaders(h http.Header) {
