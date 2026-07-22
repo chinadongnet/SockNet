@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -20,6 +21,13 @@ import (
 // startEngineDetail starts an engine wired to rec, so the proxies record
 // per-connection detail. Mirrors startEngine otherwise.
 func startEngineDetail(t *testing.T, up config.UpstreamConfig, rec *flowlog.Recorder) string {
+	url, _ := startEngineDetailRing(t, up, rec)
+	return url
+}
+
+// startEngineDetailRing also returns the log ring, so tests can assert what the
+// proxy retains in the shared log.
+func startEngineDetailRing(t *testing.T, up config.UpstreamConfig, rec *flowlog.Recorder) (string, *logging.Ring) {
 	t.Helper()
 	port := freePort(t)
 	inst := config.Instance{
@@ -27,7 +35,8 @@ func startEngineDetail(t *testing.T, up config.UpstreamConfig, rec *flowlog.Reco
 		Upstream: up,
 		Listen:   config.ListenConfig{Host: "127.0.0.1", Port: port},
 	}
-	eng := New(core.NopEvents{}, logging.NewRing(200))
+	ring := logging.NewRing(200)
+	eng := New(core.NopEvents{}, ring)
 	eng.SetDetailRecorder(rec)
 	if err := eng.Start(inst); err != nil {
 		t.Fatalf("engine start: %v", err)
@@ -37,7 +46,7 @@ func startEngineDetail(t *testing.T, up config.UpstreamConfig, rec *flowlog.Reco
 		defer cancel()
 		_ = eng.Stop(ctx)
 	})
-	return fmt.Sprintf("http://127.0.0.1:%d", port)
+	return fmt.Sprintf("http://127.0.0.1:%d", port), ring
 }
 
 // TestDetailLogRecordsPlainHTTP checks a forwarded HTTP request lands in the
@@ -162,6 +171,96 @@ func TestDetailLogDisabledRecordsNothing(t *testing.T) {
 
 	if got := rec.Records(0); len(got) != 0 {
 		t.Fatalf("disabled recorder captured %d records: %+v", len(got), got)
+	}
+}
+
+// TestDetailLogCountsChunkedUpload proves the upload counter measures bytes the
+// transport actually reads, not the declared Content-Length: a chunked body has
+// ContentLength == -1 and would otherwise be recorded as zero.
+func TestDetailLogCountsChunkedUpload(t *testing.T) {
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.Copy(io.Discard, r.Body)
+		fmt.Fprint(w, "ok")
+	}))
+	defer target.Close()
+
+	rec := flowlog.New()
+	rec.SetEnabled(true)
+	upAddr, _ := startSOCKS5(t, nil)
+	proxyURL := startEngineDetail(t, socksUpstream(upAddr, "", ""), rec)
+
+	payload := strings.Repeat("x", 4096)
+	// An io.Reader that is not a *bytes.Reader/Buffer leaves ContentLength at -1,
+	// so the request is sent chunked.
+	req, err := http.NewRequest(http.MethodPost, target.URL, struct{ io.Reader }{strings.NewReader(payload)})
+	if err != nil {
+		t.Fatalf("new request: %v", err)
+	}
+	// For an opaque reader net/http leaves the length unknown (0 or -1) and sends
+	// the body chunked — exactly the case where trusting ContentLength counts 0.
+	if req.ContentLength > 0 {
+		t.Fatalf("precondition: want unknown ContentLength, got %d", req.ContentLength)
+	}
+	resp, err := proxyClient(t, proxyURL, nil).Do(req)
+	if err != nil {
+		t.Fatalf("post: %v", err)
+	}
+	io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+
+	recs := rec.Records(0)
+	if len(recs) != 1 {
+		t.Fatalf("records = %d, want 1", len(recs))
+	}
+	if recs[0].BytesUp < int64(len(payload)) {
+		t.Errorf("bytesUp = %d, want >= %d (chunked upload undercounted)", recs[0].BytesUp, len(payload))
+	}
+}
+
+// TestLogRedactsURLPathUnlessDetailEnabled pins the privacy contract: the shared
+// log ring keeps the target host for diagnostics, but a URL's path and query are
+// only retained once the user opts into detail statistics.
+func TestLogRedactsURLPathUnlessDetailEnabled(t *testing.T) {
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, "ok")
+	}))
+	defer target.Close()
+
+	const secretPath = "/secret-path?token=shhh"
+
+	for _, tc := range []struct{ name string; on, wantPath bool }{
+		{"detail off redacts path", false, false},
+		{"detail on keeps full url", true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := flowlog.New()
+			rec.SetEnabled(tc.on)
+			upAddr, _ := startSOCKS5(t, nil)
+			proxyURL, ring := startEngineDetailRing(t, socksUpstream(upAddr, "", ""), rec)
+
+			resp, err := proxyClient(t, proxyURL, nil).Get(target.URL + secretPath)
+			if err != nil {
+				t.Fatalf("get: %v", err)
+			}
+			io.Copy(io.Discard, resp.Body)
+			resp.Body.Close()
+
+			var logged string
+			for _, e := range ring.Recent(0) {
+				logged += e.Msg + "\n"
+			}
+			if got := strings.Contains(logged, "secret-path"); got != tc.wantPath {
+				t.Errorf("path present in log = %v, want %v\nlog:\n%s", got, tc.wantPath, logged)
+			}
+			if strings.Contains(logged, "token=shhh") != tc.wantPath {
+				t.Errorf("query present in log = %v, want %v", !tc.wantPath, tc.wantPath)
+			}
+			// The host stays either way — it is needed to diagnose the proxy.
+			host, _, _ := net.SplitHostPort(target.Listener.Addr().String())
+			if !strings.Contains(logged, host) {
+				t.Errorf("target host missing from log:\n%s", logged)
+			}
+		})
 	}
 }
 

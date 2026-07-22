@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sync"
 )
 
 // newVaultNamespace returns a short random namespace for scoping credential-vault
@@ -27,6 +28,11 @@ const configFileName = "config.json"
 type Store struct {
 	path  string
 	vault Vault
+	// mu serializes access to the file. The Wails binding layer can invoke
+	// several config methods concurrently, so an unsynchronized read-modify-write
+	// could persist a stale snapshot over newer changes. Use Update for any
+	// read-modify-write instead of Load+Save.
+	mu sync.Mutex
 }
 
 // SetVault replaces the credential vault backend (tests use an in-memory one).
@@ -56,6 +62,30 @@ func (s *Store) Path() string {
 // Load reads and validates the config file. If the file does not exist it
 // returns Default() and no error, so first-run just works.
 func (s *Store) Load() (Config, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.load()
+}
+
+// Update applies fn to the persisted config and writes the result back, holding
+// the store lock across the whole read-modify-write so a concurrent Save cannot
+// be lost. It returns the config as persisted.
+func (s *Store) Update(fn func(*Config)) (Config, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	cfg, err := s.load()
+	if err != nil {
+		return Config{}, err
+	}
+	fn(&cfg)
+	if err := s.save(cfg); err != nil {
+		return Config{}, err
+	}
+	return cfg, nil
+}
+
+// load is Load without the lock; callers must hold s.mu.
+func (s *Store) load() (Config, error) {
 	data, err := os.ReadFile(s.path)
 	if errors.Is(err, os.ErrNotExist) {
 		return Default(), nil
@@ -118,6 +148,13 @@ func migrateV1(data []byte) ([]Instance, bool) {
 // the same directory and renames it over the target, so a crash mid-write can
 // never corrupt the existing config.
 func (s *Store) Save(cfg Config) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.save(cfg)
+}
+
+// save is Save without the lock; callers must hold s.mu.
+func (s *Store) save(cfg Config) error {
 	if err := cfg.Validate(); err != nil {
 		return fmt.Errorf("invalid config: %w", err)
 	}

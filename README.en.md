@@ -197,6 +197,11 @@ local HTTP proxy for exit IP and latency:
   and URLs you visit — sensitive browsing metadata. Records stay in memory only
   (1000-entry ring), are never written to disk, are discarded on exit, and can be
   cleared from the Stats page at any time.
+- Note the **log pane is independent of that switch**: while proxying, target
+  hosts are always written to the in-memory log ring (1000 entries) for
+  diagnostics. A URL's **path and query** are logged only when detail statistics
+  is on. Neither is persisted to disk; the log pane's "clear" now purges the
+  backend ring as well as the view.
 - SSH host keys are not verified by default (a warning is logged); provide a
   `SHA256:` fingerprint to prevent MITM.
 

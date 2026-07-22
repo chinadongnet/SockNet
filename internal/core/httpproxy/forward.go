@@ -2,9 +2,13 @@ package httpproxy
 
 import (
 	"io"
+	"net"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
 	"strconv"
+
+	"github.com/chinadong/socknet/internal/core/flowlog"
 )
 
 // hopHeaders are hop-by-hop headers that must not be forwarded end-to-end.
@@ -25,7 +29,7 @@ var hopHeaders = []string{
 func (s *Server) handleForward(w http.ResponseWriter, r *http.Request) {
 	if !r.URL.IsAbs() || r.URL.Host == "" {
 		http.Error(w, "Bad Request: absolute-form URI required for proxy", http.StatusBadRequest)
-		s.log.Warn("rejected non-absolute request URI: " + r.RequestURI)
+		s.log.Warn("rejected non-absolute request URI")
 		return
 	}
 
@@ -33,20 +37,43 @@ func (s *Server) handleForward(w http.ResponseWriter, r *http.Request) {
 	entry := s.detail.Begin(s.line, "HTTP", clientAddr(r), host, port)
 	defer entry.End()
 	entry.SetRequest(r.Method, r.URL.String())
-	entry.SetIP(s.targetIP(host, nil))
-	if r.ContentLength > 0 {
-		entry.AddUp(r.ContentLength)
+	if ip := s.targetIP(host, nil); ip != "" {
+		entry.SetIP(ip)
 	}
 
 	outReq := r.Clone(r.Context())
 	outReq.RequestURI = "" // must be empty for client requests
 	removeHopHeaders(outReq.Header)
 
+	if entry != nil {
+		// Count what is actually uploaded: ContentLength is only a declaration
+		// (-1 for chunked bodies) and does not reflect truncated or rejected
+		// sends, so meter the body as RoundTrip reads it.
+		if outReq.Body != nil {
+			outReq.Body = &countingBody{rc: outReq.Body, entry: entry}
+		}
+		// A direct line dials the destination from this machine, so the dialed
+		// peer address really is the target; capture it via httptrace since the
+		// transport owns the connection.
+		if s.directIP {
+			outReq = outReq.WithContext(httptrace.WithClientTrace(outReq.Context(), &httptrace.ClientTrace{
+				GotConn: func(info httptrace.GotConnInfo) {
+					if info.Conn == nil {
+						return
+					}
+					if h, _, err := net.SplitHostPort(info.Conn.RemoteAddr().String()); err == nil {
+						entry.SetIP(h)
+					}
+				},
+			}))
+		}
+	}
+
 	resp, err := s.transport.RoundTrip(outReq)
 	if err != nil {
 		entry.Fail(err)
 		http.Error(w, "Bad Gateway", http.StatusBadGateway)
-		s.log.Warn(r.Method + " " + r.URL.String() + " failed: " + err.Error())
+		s.log.Warn(r.Method + " " + s.logURL(r.URL) + " failed: " + err.Error())
 		return
 	}
 	defer resp.Body.Close()
@@ -61,8 +88,26 @@ func (s *Server) handleForward(w http.ResponseWriter, r *http.Request) {
 	n, _ := io.CopyBuffer(w, resp.Body, *bp)
 	s.stats.AddDown(n)
 	entry.AddDown(n)
-	s.log.Info(r.Method + " " + r.URL.String() + " -> " + resp.Status)
+	s.log.Info(r.Method + " " + s.logURL(r.URL) + " -> " + resp.Status)
 }
+
+// countingBody meters a request body into the detail entry as it is actually
+// read by the transport, so chunked and partially-sent uploads are counted
+// correctly rather than trusting the declared Content-Length.
+type countingBody struct {
+	rc    io.ReadCloser
+	entry *flowlog.Entry
+}
+
+func (b *countingBody) Read(p []byte) (int, error) {
+	n, err := b.rc.Read(p)
+	if n > 0 {
+		b.entry.AddUp(int64(n))
+	}
+	return n, err
+}
+
+func (b *countingBody) Close() error { return b.rc.Close() }
 
 // hostPort splits a proxied absolute URL into host and port, defaulting the port
 // from the scheme when the URL omits it.

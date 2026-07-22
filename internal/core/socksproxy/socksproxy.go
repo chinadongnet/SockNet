@@ -128,7 +128,7 @@ func (s *Server) Handle(conn net.Conn) {
 	defer untrackUp()
 
 	s.log.Info("SOCKS5 CONNECT " + target + " established")
-	pipe(client, up)
+	entry.Fail(pipe(client, up))
 }
 
 // targetIP returns the destination IP for the detail log, or "" when it is not
@@ -302,27 +302,48 @@ var bufPool = sync.Pool{
 }
 
 // pipe copies bytes in both directions until either side ends, half-closing the
-// write side of each peer as its source drains, then fully closing both.
-func pipe(a, b *stats.Conn) {
+// write side of each peer as its source drains, then fully closing both. It
+// returns the first genuine transfer error, or nil for a clean close.
+func pipe(a, b *stats.Conn) error {
 	var wg sync.WaitGroup
+	var mu sync.Mutex
+	var firstErr error
+	note := func(err error) {
+		if err == nil {
+			return
+		}
+		mu.Lock()
+		if firstErr == nil {
+			firstErr = err
+		}
+		mu.Unlock()
+	}
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		copyBuf(b, a)
+		note(copyBuf(b, a))
 		_ = b.CloseWrite()
 	}()
 	go func() {
 		defer wg.Done()
-		copyBuf(a, b)
+		note(copyBuf(a, b))
 		_ = a.CloseWrite()
 	}()
 	wg.Wait()
 	_ = a.Close()
 	_ = b.Close()
+	return firstErr
 }
 
-func copyBuf(dst io.Writer, src io.Reader) {
+// copyBuf copies src into dst and reports a genuine transfer failure. A clean
+// EOF is not an error, and neither is net.ErrClosed: graceful stop force-closes
+// tracked connections, which must not be reported as a tunnel failure.
+func copyBuf(dst io.Writer, src io.Reader) error {
 	bp := bufPool.Get().(*[]byte)
 	defer bufPool.Put(bp)
-	_, _ = io.CopyBuffer(dst, src, *bp)
+	_, err := io.CopyBuffer(dst, src, *bp)
+	if err == nil || errors.Is(err, io.EOF) || errors.Is(err, net.ErrClosed) {
+		return nil
+	}
+	return err
 }

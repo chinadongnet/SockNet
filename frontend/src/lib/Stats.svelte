@@ -67,6 +67,15 @@
   // 打开后后端才开始记录；记录只存在内存环形缓冲（上限 1000 条，满则汰旧），
   // 不落盘，退出即清空。
   let detailOn = !!config.detailStats;
+  // Keep the switch in step with the persisted config: importing/saving a config
+  // while this view stays mounted must not leave the UI showing "off" while the
+  // backend is recording. Only react to changes that did not originate here.
+  $: syncDetail(!!config.detailStats);
+  function syncDetail(persisted: boolean) {
+    if (persisted === detailOn) return;
+    detailOn = persisted;
+    if (persisted) startPolling(); else stopPolling();
+  }
   let detailErr = "";
   let records: FlowRecord[] = [];
   let detailTimer: ReturnType<typeof setInterval> | undefined;
@@ -113,7 +122,7 @@
     ? records.filter((r) => {
         const q = filter.trim().toLowerCase();
         return r.host.toLowerCase().includes(q) || (r.url ?? "").toLowerCase().includes(q)
-          || r.line.toLowerCase().includes(q) || r.ip.includes(q);
+          || r.line.toLowerCase().includes(q) || r.ip.includes(q) || r.client.toLowerCase().includes(q);
       })
     : records;
 
@@ -207,8 +216,10 @@
     </div>
 
     <p class="note">
-      开启后按连接记录<strong>目标地址、端口、IP、URL、上下行字节</strong>等明细。记录含访问的域名/URL，属敏感信息；
-      仅保存在内存（上限 {1000} 条，满则汰旧），<strong>不写入磁盘</strong>，退出即清空。
+      开启后按连接记录<strong>客户端、目标地址、端口、IP、URL、上下行字节</strong>等明细。记录含访问的域名/URL，属敏感信息；
+      仅保存在内存（上限 1000 条，满则汰旧），<strong>不写入磁盘</strong>，退出即清空。<br />
+      注意：即使本开关关闭，<strong>日志面板仍会记录目标主机</strong>（用于排障）；完整 URL 的路径与查询参数只在开启本开关时才写入日志。
+      需要清除请用日志面板的「清空」。
     </p>
 
     {#if detailErr}<div class="err">{detailErr}</div>{/if}
@@ -228,7 +239,7 @@
         <div class="dwrap">
           <div class="dtbl">
             <div class="dtr dth">
-              <span>时间</span><span>线路</span><span>协议</span><span>目标</span><span>端口</span>
+              <span>时间</span><span>线路</span><span>协议</span><span>客户端</span><span>目标</span><span>端口</span>
               <span>IP</span><span>URL</span><span>↑</span><span>↓</span><span>耗时</span>
             </div>
             {#each shown as r (r.id)}
@@ -236,6 +247,7 @@
                 <span class="mono dim2">{hhmmss(r.start)}</span>
                 <span class="c-name">{r.line}</span>
                 <span class="proto">{r.proto}</span>
+                <span class="mono trunc" title={r.client}>{r.client}</span>
                 <span class="mono trunc" title={r.host}>{r.host}</span>
                 <span class="mono">{r.port}</span>
                 <span class="mono trunc" title={r.ip || "本地不可知（由上游解析）"}>{r.ip || "—"}</span>
@@ -303,8 +315,8 @@
 
   /* 明细列多，横向可滚动，避免撑破页面 */
   .dwrap { overflow-x: auto; }
-  .dtbl { display: flex; flex-direction: column; font-size: 11.5px; min-width: 900px; }
-  .dtr { display: grid; grid-template-columns: 74px 90px 62px 1.5fr 52px 110px 2fr 74px 74px 70px; gap: 8px; align-items: center; padding: 6px 0; border-top: 1px solid var(--border); }
+  .dtbl { display: flex; flex-direction: column; font-size: 11.5px; min-width: 1040px; }
+  .dtr { display: grid; grid-template-columns: 74px 88px 60px 118px 1.4fr 50px 108px 1.8fr 72px 72px 68px; gap: 8px; align-items: center; padding: 6px 0; border-top: 1px solid var(--border); }
   .dtr.dth { color: var(--faint); font-size: 10.5px; text-transform: uppercase; letter-spacing: 0.03em; border-top: none; }
   .dtr.active { background: color-mix(in srgb, var(--accent) 7%, transparent); }
   .proto { font-size: 10.5px; font-weight: 600; color: var(--muted); }

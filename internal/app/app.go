@@ -88,12 +88,9 @@ func (a *App) SaveConfig(cfg config.Config) error {
 // Turning it off stops recording but keeps what was already collected; the UI
 // offers ClearDetailStats to discard it.
 func (a *App) SetDetailStats(on bool) error {
-	cfg, err := a.store.Load()
-	if err != nil {
-		return err
-	}
-	cfg.DetailStats = on
-	if err := a.store.Save(cfg); err != nil {
+	// Read-modify-write through the store's serialized Update so a concurrent
+	// SaveConfig from the top bar cannot be overwritten by a stale snapshot.
+	if _, err := a.store.Update(func(c *config.Config) { c.DetailStats = on }); err != nil {
 		return err
 	}
 	a.supervisor.DetailLog().SetEnabled(on)
@@ -117,6 +114,11 @@ func (a *App) GetDetailStats(limit int) []flowlog.Record {
 
 // ClearDetailStats discards every collected detail record.
 func (a *App) ClearDetailStats() { a.supervisor.DetailLog().Clear() }
+
+// ClearLogs empties the in-memory log ring. Proxy activity records destination
+// hosts there independently of detail statistics, so clearing it is the only way
+// to purge that retention.
+func (a *App) ClearLogs() { a.log.Clear() }
 
 // StartAll starts every enabled instance from the saved config.
 func (a *App) StartAll() error {

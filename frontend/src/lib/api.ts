@@ -66,6 +66,11 @@ export function getDetailStats(limit: number): Promise<FlowRecord[]> {
 export function clearDetailStats(): Promise<void> {
   return App.ClearDetailStats() as Promise<void>;
 }
+// Clears the backend log ring, which retains destination hosts from proxy
+// activity independently of the detail-statistics toggle.
+export function clearLogs(): Promise<void> {
+  return App.ClearLogs() as Promise<void>;
+}
 export function onEvent<T>(name: string, cb: (data: T) => void): void {
   EventsOn(name, cb as (...args: any[]) => void);
 }

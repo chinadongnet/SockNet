@@ -1,6 +1,8 @@
 package httpproxy
 
 import (
+	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -42,19 +44,23 @@ func (s *Server) handleConnect(w http.ResponseWriter, r *http.Request) {
 
 	hj, ok := w.(http.Hijacker)
 	if !ok {
+		err := errors.New("ResponseWriter does not support hijacking")
+		entry.Fail(err)
 		_ = upConn.Close()
 		http.Error(w, "Internal Server Error", http.StatusInternalServerError)
-		s.log.Error("CONNECT: ResponseWriter does not support hijacking")
+		s.log.Error("CONNECT: " + err.Error())
 		return
 	}
 	clientConn, _, err := hj.Hijack()
 	if err != nil {
+		entry.Fail(fmt.Errorf("hijack: %w", err))
 		_ = upConn.Close()
 		s.log.Error("CONNECT: hijack failed: " + err.Error())
 		return
 	}
 
 	if _, err := clientConn.Write([]byte("HTTP/1.1 200 Connection Established\r\n\r\n")); err != nil {
+		entry.Fail(fmt.Errorf("write CONNECT response: %w", err))
 		_ = clientConn.Close()
 		_ = upConn.Close()
 		return
@@ -71,27 +77,43 @@ func (s *Server) handleConnect(w http.ResponseWriter, r *http.Request) {
 	defer untrackUp()
 
 	s.log.Info("CONNECT " + target + " established")
-	s.pipe(client, up)
+	// A mid-stream copy error means the tunnel ended abnormally; record it so
+	// the detail row is not indistinguishable from a clean completion.
+	entry.Fail(s.pipe(client, up))
 }
 
 // pipe copies bytes in both directions until either side ends, half-closing the
-// write side of each peer as its source drains, then fully closing both.
-func (s *Server) pipe(a, b *stats.Conn) {
+// write side of each peer as its source drains, then fully closing both. It
+// returns the first copy error, or nil for a clean close by either side.
+func (s *Server) pipe(a, b *stats.Conn) error {
 	var wg sync.WaitGroup
+	var mu sync.Mutex
+	var firstErr error
+	note := func(err error) {
+		if err == nil {
+			return
+		}
+		mu.Lock()
+		if firstErr == nil {
+			firstErr = err
+		}
+		mu.Unlock()
+	}
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		copyBuf(b, a) // a -> b
+		note(copyBuf(b, a)) // a -> b
 		_ = b.CloseWrite()
 	}()
 	go func() {
 		defer wg.Done()
-		copyBuf(a, b) // b -> a
+		note(copyBuf(a, b)) // b -> a
 		_ = a.CloseWrite()
 	}()
 	wg.Wait()
 	_ = a.Close()
 	_ = b.Close()
+	return firstErr
 }
 
 // clientAddr reports the requesting client's address for the detail log.
@@ -117,8 +139,15 @@ func (s *Server) targetIP(host string, upConn net.Conn) string {
 	return ""
 }
 
-func copyBuf(dst io.Writer, src io.Reader) {
+// copyBuf copies src into dst and reports a genuine transfer failure. A clean
+// EOF is not an error, and neither is net.ErrClosed: graceful stop force-closes
+// tracked connections, which must not be reported as a tunnel failure.
+func copyBuf(dst io.Writer, src io.Reader) error {
 	bp := bufPool.Get().(*[]byte)
 	defer bufPool.Put(bp)
-	_, _ = io.CopyBuffer(dst, src, *bp)
+	_, err := io.CopyBuffer(dst, src, *bp)
+	if err == nil || errors.Is(err, io.EOF) || errors.Is(err, net.ErrClosed) {
+		return nil
+	}
+	return err
 }
