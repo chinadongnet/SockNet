@@ -5,6 +5,7 @@ import { EventsOn, ClipboardSetText } from "../../wailsjs/runtime/runtime";
 import type {
   Config, InstanceStatus, TestResult, UpstreamConfig, LogEntry,
   PlatformInfo, IPResult, SpeedResult, ExportResult, ImportResult, NetInterface,
+  FlowRecord,
 } from "./types";
 
 export function getConfig(): Promise<Config> {
@@ -54,6 +55,21 @@ export function exportConfig(): Promise<ExportResult> {
 }
 export function importConfig(): Promise<ImportResult> {
   return App.ImportConfig() as Promise<ImportResult>;
+}
+// Detail statistics (opt-in per-connection log; see FlowRecord).
+export function setDetailStats(on: boolean): Promise<void> {
+  return App.SetDetailStats(on) as Promise<void>;
+}
+export function getDetailStats(limit: number): Promise<FlowRecord[]> {
+  return App.GetDetailStats(limit) as Promise<FlowRecord[]>;
+}
+export function clearDetailStats(): Promise<void> {
+  return App.ClearDetailStats() as Promise<void>;
+}
+// Clears the backend log ring, which retains destination hosts from proxy
+// activity independently of the detail-statistics toggle.
+export function clearLogs(): Promise<void> {
+  return App.ClearLogs() as Promise<void>;
 }
 export function onEvent<T>(name: string, cb: (data: T) => void): void {
   EventsOn(name, cb as (...args: any[]) => void);

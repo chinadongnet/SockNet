@@ -1,6 +1,14 @@
 <script lang="ts">
   import { afterUpdate } from "svelte";
   import { logs } from "./stores";
+  import { clearLogs } from "./api";
+
+  // Clear the backend ring too: it retains destination hosts from proxy
+  // activity, so emptying only this view would leave that data in memory.
+  async function onClear() {
+    logs.set([]);
+    try { await clearLogs(); } catch (_) { /* view is cleared regardless */ }
+  }
 
   let box: HTMLDivElement;
   let stick = true;
@@ -25,7 +33,7 @@
 <section class="card">
   <div class="head">
     <h2>日志</h2>
-    <button class="btn btn-xs" on:click={() => logs.set([])}>清空</button>
+    <button class="btn btn-xs" on:click={onClear}>清空</button>
   </div>
   <div class="log" bind:this={box} on:scroll={onScroll}>
     {#each $logs as e}

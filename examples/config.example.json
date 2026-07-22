@@ -46,10 +46,35 @@
       }
     },
     {
+      "id": "line-direct",
+      "name": "示例-直连（指定出口网卡）",
+      "enabled": false,
+      "note": "直连不需要服务器：把本机自身的网络出口发布为代理。upstream.localIP 指定走哪块网卡（留空 = 自动，按系统路由表）；多网卡机器可为每块网卡各建一条。注意：直连线路不能开启 tun（会形成路由回环，保存时会被拦截）。",
+      "upstream": {
+        "id": "line-direct",
+        "type": "direct",
+        "localIP": "192.168.1.10"
+      },
+      "listen": {
+        "host": "0.0.0.0",
+        "port": 18082,
+        "auth": { "username": "lanuser", "password": "lanpass" }
+      },
+      "tun": {
+        "enabled": false,
+        "name": "SockNet3",
+        "address": "10.6.9.1",
+        "netmask": "255.255.255.0",
+        "dns": "1.1.1.1",
+        "mtu": 1500,
+        "manualRoute": false
+      }
+    },
+    {
       "id": "line-group",
       "name": "示例-线路组（竞速加速）",
       "enabled": false,
-      "note": "把上面两条线路聚合，strategy 可选 failover / race / roundrobin。",
+      "note": "把上面的 SSH / SOCKS5 两条线路聚合，strategy 可选 failover / race / roundrobin。",
       "upstream": {
         "id": "line-group",
         "type": "group",
@@ -58,11 +83,11 @@
         "strategy": "race",
         "memberIds": ["line-ssh", "line-socks5"]
       },
-      "listen": { "host": "127.0.0.1", "port": 18082, "auth": null },
+      "listen": { "host": "127.0.0.1", "port": 18083, "auth": null },
       "tun": {
         "enabled": false,
-        "name": "SockNet3",
-        "address": "10.6.9.1",
+        "name": "SockNet4",
+        "address": "10.6.10.1",
         "netmask": "255.255.255.0",
         "dns": "1.1.1.1",
         "mtu": 1500,
@@ -80,5 +105,6 @@
   ],
   "defaultCredentialId": "acct-root",
   "logLevel": "info",
-  "encryptCredentials": false
+  "encryptCredentials": false,
+  "detailStats": false
 }

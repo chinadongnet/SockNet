@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/chinadong/socknet/internal/config"
+	"github.com/chinadong/socknet/internal/core/flowlog"
 	"github.com/chinadong/socknet/internal/core/stats"
 )
 
@@ -62,12 +63,23 @@ type Server struct {
 	stats  *stats.Stats
 	log    Logger
 	auth   *config.BasicAuth // nil = no authentication required
+
+	// Optional per-connection detail log (off unless the user enables it).
+	detail   *flowlog.Recorder
+	line     string
+	directIP bool // upstream dials the target locally, so its RemoteAddr is the real destination
 }
 
 // New builds a Server dialing through d, counting into st, logging to log, and
 // optionally requiring username/password auth.
 func New(d Dialer, st *stats.Stats, log Logger, auth *config.BasicAuth) *Server {
 	return &Server{dialer: d, stats: st, log: log, auth: auth}
+}
+
+// SetDetail attaches the shared detail-log recorder. See httpproxy.Server.SetDetail
+// for the meaning of directIP.
+func (s *Server) SetDetail(rec *flowlog.Recorder, line string, directIP bool) {
+	s.detail, s.line, s.directIP = rec, line, directIP
 }
 
 // Handle serves one SOCKS5 client connection to completion and closes it. The
@@ -87,27 +99,53 @@ func (s *Server) Handle(conn net.Conn) {
 	}
 	_ = conn.SetDeadline(time.Time{})
 
+	host, portStr, _ := net.SplitHostPort(target)
+	port, _ := strconv.Atoi(portStr)
+	entry := s.detail.Begin(s.line, "SOCKS5", conn.RemoteAddr().String(), host, port)
+	defer entry.End()
+	// Count only the tunnelled payload, not the handshake already read above.
+	client.SetExtra(entry.Up())
+
 	ctx, cancel := context.WithTimeout(context.Background(), dialTimeout)
 	upConn, err := s.dialer.DialContext(ctx, "tcp", target)
 	cancel()
 	if err != nil {
+		entry.Fail(err)
 		_ = writeReply(client, replyFor(err))
 		_ = client.Close()
 		s.log.Warn("SOCKS5 CONNECT " + target + " failed: " + err.Error())
 		return
 	}
+	entry.SetIP(s.targetIP(host, upConn))
 	if err := writeReply(client, repSuccess); err != nil {
 		_ = client.Close()
 		_ = upConn.Close()
 		return
 	}
 
-	up := stats.WrapConn(upConn, s.stats, stats.DirDown)
+	up := stats.WrapConnCounted(upConn, s.stats, stats.DirDown, entry.Down())
 	_, untrackUp := s.stats.Track(up)
 	defer untrackUp()
 
 	s.log.Info("SOCKS5 CONNECT " + target + " established")
-	pipe(client, up)
+	entry.Fail(pipe(client, up))
+}
+
+// targetIP returns the destination IP for the detail log, or "" when it is not
+// known locally — see httpproxy.Server.targetIP.
+func (s *Server) targetIP(host string, upConn net.Conn) string {
+	if net.ParseIP(host) != nil {
+		return host
+	}
+	if !s.directIP || upConn == nil {
+		return ""
+	}
+	if ra := upConn.RemoteAddr(); ra != nil {
+		if h, _, err := net.SplitHostPort(ra.String()); err == nil {
+			return h
+		}
+	}
+	return ""
 }
 
 // handshake performs method negotiation, optional auth, and reads the CONNECT
@@ -264,27 +302,48 @@ var bufPool = sync.Pool{
 }
 
 // pipe copies bytes in both directions until either side ends, half-closing the
-// write side of each peer as its source drains, then fully closing both.
-func pipe(a, b *stats.Conn) {
+// write side of each peer as its source drains, then fully closing both. It
+// returns the first genuine transfer error, or nil for a clean close.
+func pipe(a, b *stats.Conn) error {
 	var wg sync.WaitGroup
+	var mu sync.Mutex
+	var firstErr error
+	note := func(err error) {
+		if err == nil {
+			return
+		}
+		mu.Lock()
+		if firstErr == nil {
+			firstErr = err
+		}
+		mu.Unlock()
+	}
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		copyBuf(b, a)
+		note(copyBuf(b, a))
 		_ = b.CloseWrite()
 	}()
 	go func() {
 		defer wg.Done()
-		copyBuf(a, b)
+		note(copyBuf(a, b))
 		_ = a.CloseWrite()
 	}()
 	wg.Wait()
 	_ = a.Close()
 	_ = b.Close()
+	return firstErr
 }
 
-func copyBuf(dst io.Writer, src io.Reader) {
+// copyBuf copies src into dst and reports a genuine transfer failure. A clean
+// EOF is not an error, and neither is net.ErrClosed: graceful stop force-closes
+// tracked connections, which must not be reported as a tunnel failure.
+func copyBuf(dst io.Writer, src io.Reader) error {
 	bp := bufPool.Get().(*[]byte)
 	defer bufPool.Put(bp)
-	_, _ = io.CopyBuffer(dst, src, *bp)
+	_, err := io.CopyBuffer(dst, src, *bp)
+	if err == nil || errors.Is(err, io.EOF) || errors.Is(err, net.ErrClosed) {
+		return nil
+	}
+	return err
 }

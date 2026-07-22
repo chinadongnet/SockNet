@@ -67,7 +67,31 @@ export interface Config {
   credentials?: Credential[];
   defaultCredentialId?: string;
   encryptCredentials?: boolean;
+  detailStats?: boolean;
   vaultNamespace?: string;
+}
+
+// FlowRecord is one connection in the opt-in detail statistics log. `ip` is empty
+// when the destination IP is not knowable locally (a SOCKS5/SSH upstream resolves
+// the name remotely); `url`/`method`/`status` are set for plain HTTP only, since
+// a CONNECT tunnel's contents are encrypted.
+export interface FlowRecord {
+  id: number;
+  line: string;
+  proto: string;
+  client: string;
+  host: string;
+  port: number;
+  ip: string;
+  method?: string;
+  url?: string;
+  status?: number;
+  bytesUp: number;
+  bytesDown: number;
+  start: string;
+  durationMs: number;
+  active: boolean;
+  err?: string;
 }
 
 export interface StatsSnapshot {

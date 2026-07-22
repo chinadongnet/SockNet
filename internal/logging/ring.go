@@ -30,6 +30,19 @@ func NewRing(size int) *Ring {
 	return &Ring{buf: make([]core.LogEntry, size)}
 }
 
+// Clear discards every buffered entry. Proxy activity puts destination hosts in
+// this ring, so the UI must be able to purge it on demand rather than only
+// clearing its own copy.
+func (r *Ring) Clear() {
+	r.mu.Lock()
+	for i := range r.buf {
+		r.buf[i] = core.LogEntry{}
+	}
+	r.next = 0
+	r.full = false
+	r.mu.Unlock()
+}
+
 // SetSink sets (or clears, with nil) the live sink invoked on each Log call.
 func (r *Ring) SetSink(s Sink) {
 	r.mu.Lock()

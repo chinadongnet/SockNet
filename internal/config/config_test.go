@@ -1,8 +1,10 @@
 package config
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 )
 
@@ -300,6 +302,91 @@ func TestStore_SaveStripsResolvedMembers(t *testing.T) {
 	}
 	if len(got.Instances[2].Upstream.MemberIDs) != 2 {
 		t.Errorf("memberIds not persisted: %+v", got.Instances[2].Upstream.MemberIDs)
+	}
+}
+
+// Update must apply on top of the current file under a lock. Concurrent
+// read-modify-writes through Load+Save would lose appends; through Update every
+// one must survive.
+func TestStore_UpdateNoLostWrites(t *testing.T) {
+	s := NewStoreAt(filepath.Join(t.TempDir(), "config.json"))
+	s.SetVault(newMemVault())
+	if err := s.Save(validCfg()); err != nil {
+		t.Fatalf("seed save: %v", err)
+	}
+
+	const n = 40
+	var wg sync.WaitGroup
+	wg.Add(n)
+	errs := make(chan error, n)
+	for i := 0; i < n; i++ {
+		go func(i int) {
+			defer wg.Done()
+			_, err := s.Update(func(c *Config) {
+				c.Credentials = append(c.Credentials, Credential{
+					ID: fmt.Sprintf("cred-%d", i), Name: fmt.Sprintf("acct %d", i),
+				})
+			})
+			errs <- err
+		}(i)
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatalf("concurrent update: %v", err)
+		}
+	}
+
+	got, err := s.Load()
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	if len(got.Credentials) != n {
+		t.Fatalf("credentials = %d, want %d (lost writes)", len(got.Credentials), n)
+	}
+	seen := map[string]bool{}
+	for _, c := range got.Credentials {
+		seen[c.ID] = true
+	}
+	for i := 0; i < n; i++ {
+		if !seen[fmt.Sprintf("cred-%d", i)] {
+			t.Fatalf("update %d was lost", i)
+		}
+	}
+}
+
+// A concurrent whole-config Save must not be silently reverted by an in-flight
+// Update, and vice versa: both are serialized, so the file stays valid and the
+// last writer's view is internally consistent.
+func TestStore_UpdateSerializesWithSave(t *testing.T) {
+	s := NewStoreAt(filepath.Join(t.TempDir(), "config.json"))
+	s.SetVault(newMemVault())
+	if err := s.Save(validCfg()); err != nil {
+		t.Fatalf("seed save: %v", err)
+	}
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 50; i++ {
+			cfg := validCfg()
+			cfg.LogLevel = "debug"
+			_ = s.Save(cfg)
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 50; i++ {
+			_, _ = s.Update(func(c *Config) { c.DetailStats = true })
+		}
+	}()
+	wg.Wait()
+
+	// Whatever the interleaving, the file must still parse and validate.
+	if _, err := s.Load(); err != nil {
+		t.Fatalf("config corrupted by concurrent writers: %v", err)
 	}
 }
 
