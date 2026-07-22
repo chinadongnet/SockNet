@@ -26,6 +26,7 @@ import (
 type SSH struct {
 	name        string
 	addr        string
+	localAddr   net.Addr // optional egress bind address (nil = OS default)
 	sshCfg      *ssh.ClientConfig
 	dialTimeout time.Duration
 	verifyHost  bool
@@ -62,8 +63,9 @@ func NewSSH(cfg config.UpstreamConfig, dialTimeout time.Duration) (*SSH, error) 
 	}
 
 	return &SSH{
-		name: upstreamName(cfg),
-		addr: cfg.Addr(),
+		name:      upstreamName(cfg),
+		addr:      cfg.Addr(),
+		localAddr: localTCPAddr(net.ParseIP(cfg.LocalIP)),
 		sshCfg: &ssh.ClientConfig{
 			User:            cfg.Username,
 			Auth:            auth,
@@ -181,7 +183,7 @@ func (s *SSH) getClient(ctx context.Context) (*ssh.Client, error) {
 
 // connectOnce performs a single TCP dial + SSH handshake.
 func (s *SSH) connectOnce(ctx context.Context) (*ssh.Client, error) {
-	d := net.Dialer{Timeout: s.dialTimeout}
+	d := net.Dialer{Timeout: s.dialTimeout, LocalAddr: s.localAddr}
 	tcp, err := d.DialContext(ctx, "tcp", s.addr)
 	if err != nil {
 		return nil, fmt.Errorf("ssh dial %s: %w", s.addr, err)

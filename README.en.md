@@ -113,13 +113,17 @@ go test ./...        # core engine tests (no external dependencies)
 ## Usage
 
 1. Open `SockNet.exe` → "+ Add line" on the left.
-2. Pick the upstream type (SSH / SOCKS5) and fill in the server address; for SSH
-   set the account plus a password or "Certificate (private key)". Click "Test
-   upstream" to verify.
+2. Pick the upstream type (SSH / SOCKS5 / group / direct) and fill in the server
+   address; for SSH set the account plus a password or "Certificate (private
+   key)". Click "Test upstream" to verify. **Direct** needs no server: it
+   publishes the local machine's own network egress (optionally pinned to one
+   NIC) as a proxy — multi-homed hosts can create one direct line per NIC to
+   expose several proxies at once.
 3. Set the local proxy port (default 18080; auto-incremented per line). The
    virtual NIC is off by default — enable it only for global mode.
 4. Click the line's "Start" or "Start all" at the top, then point your
-   browser/app's HTTP proxy at `http://127.0.0.1:<port>`.
+   browser/app's proxy at `http://127.0.0.1:<port>` (HTTP) or
+   `socks5://127.0.0.1:<port>` (SOCKS5 — same port, protocol auto-detected).
 5. Once connected, view the **public exit IP** and run a **speed test**.
 
 ### Virtual NIC / global mode (Windows)
@@ -178,7 +182,9 @@ local HTTP proxy for exit IP and latency:
   user), leaving only `@wincred` placeholders in `config.json`; large keys are
   chunked automatically. Note the config is no longer fully portable while
   enabled (credentials stay with the Windows user).
-- The local proxy binds to `127.0.0.1` only by default.
+- The local proxy binds to `127.0.0.1` by default; each line's "listen address"
+  setting can switch it to LAN (`0.0.0.0`) or a specific interface IP — enable
+  local proxy auth when exposing it.
 - SSH host keys are not verified by default (a warning is logged); provide a
   `SHA256:` fingerprint to prevent MITM.
 
@@ -192,6 +198,9 @@ local HTTP proxy for exit IP and latency:
 - [x] Multi-line fallback / racing / load balancing (line groups)
 - [x] Full UDP support in global mode (SOCKS5 upstreams, UDP ASSOCIATE)
 - [x] Encrypted credential storage (Windows Credential Manager, optional)
+- [x] Local SOCKS5 proxy on the same port (CONNECT, shares HTTP's port/auth)
+- [x] Upstream egress NIC selection (multi-homed hosts pick the outbound interface)
+- [x] Direct lines: publish the local network (per NIC) as HTTP/SOCKS5 proxies
 
 ## Changelog
 

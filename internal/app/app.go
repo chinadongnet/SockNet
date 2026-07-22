@@ -7,6 +7,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"runtime"
@@ -161,6 +162,42 @@ func (a *App) GetPlatform() PlatformInfo {
 		IsAdmin:        tunstack.IsAdmin(),
 		VaultSupported: config.VaultSupported(),
 	}
+}
+
+// ListNetInterfaces enumerates up, non-loopback local interface addresses so
+// the UI can offer them as upstream egress (outbound bind) choices. IPv4
+// addresses are listed before IPv6 within each interface's address order.
+func (a *App) ListNetInterfaces() []NetInterface {
+	out := []NetInterface{}
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		return out
+	}
+	for _, ifc := range ifaces {
+		if ifc.Flags&net.FlagUp == 0 || ifc.Flags&net.FlagLoopback != 0 {
+			continue
+		}
+		addrs, err := ifc.Addrs()
+		if err != nil {
+			continue
+		}
+		var v4, v6 []NetInterface
+		for _, ad := range addrs {
+			ipnet, ok := ad.(*net.IPNet)
+			if !ok || ipnet.IP.IsLoopback() || ipnet.IP.IsLinkLocalUnicast() {
+				continue
+			}
+			ni := NetInterface{Name: ifc.Name, IP: ipnet.IP.String()}
+			if ipnet.IP.To4() != nil {
+				v4 = append(v4, ni)
+			} else {
+				v6 = append(v6, ni)
+			}
+		}
+		out = append(out, v4...)
+		out = append(out, v6...)
+	}
+	return out
 }
 
 // GetTunRoutePlan returns the routing commands for one instance's virtual NIC.

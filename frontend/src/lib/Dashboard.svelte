@@ -27,16 +27,20 @@
   $: tunUp = $statuses.filter((s) => s.tunRunning).length;
   $: accountCount = config.credentials?.length ?? 0;
 
-  // The deployed proxy endpoint for a line (host:port with optional auth).
-  function proxyURL(inst: Instance): string {
+  // The deployed proxy endpoint for a line (host:port with optional auth). The
+  // same port speaks both protocols; scheme just labels the URL for the client.
+  function proxyURL(inst: Instance, scheme: "http" | "socks5" = "http"): string {
     const host = inst.listen.host === "0.0.0.0" ? "127.0.0.1" : inst.listen.host;
     const auth = inst.listen.auth ? `${inst.listen.auth.username}:${inst.listen.auth.password}@` : "";
-    return `http://${auth}${host}:${inst.listen.port}`;
+    return `${scheme}://${auth}${host}:${inst.listen.port}`;
   }
   function upstreamText(inst: Instance): string {
     if (inst.upstream.type === "group") {
       const n = inst.upstream.memberIds?.length ?? 0;
       return `线路组 · ${n} 成员`;
+    }
+    if (inst.upstream.type === "direct") {
+      return `直连 · ${inst.upstream.localIP || "本机网络"}`;
     }
     return `${upstreamLabel[inst.upstream.type] ?? inst.upstream.type} · ${inst.upstream.host || "未配置"}`;
   }
@@ -78,7 +82,7 @@
 
   <!-- 部署的代理 -->
   <section class="card">
-    <div class="chead"><h3>部署的代理</h3><span class="hint">指向 HTTP 代理即可使用；点地址或「复制」，也可选中后 Ctrl+C</span></div>
+    <div class="chead"><h3>部署的代理</h3><span class="hint">同一端口同时支持 HTTP 与 SOCKS5，按客户端需要选一种地址；点地址即复制</span></div>
     {#if runningInstances.length === 0}
       <div class="empty-row">没有正在运行的线路。启动某条线路后，其本机代理地址会显示在这里。</div>
     {:else}
@@ -87,8 +91,10 @@
           <div class="proxy">
             <span class="led" data-tone="running"></span>
             <span class="pname">{inst.name || inst.id}</span>
-            <button class="url mono" title="点击复制" on:click={() => onCopy(inst.id, proxyURL(inst))}>{proxyURL(inst)}</button>
-            <button class="btn btn-xs" on:click={() => onCopy(inst.id, proxyURL(inst))}>{copied === inst.id ? "已复制 ✓" : "复制"}</button>
+            <button class="url mono" title="点击复制" on:click={() => onCopy(inst.id + ":http", proxyURL(inst))}>{proxyURL(inst)}</button>
+            <button class="btn btn-xs" on:click={() => onCopy(inst.id + ":http", proxyURL(inst))}>{copied === inst.id + ":http" ? "已复制 ✓" : "复制"}</button>
+            <button class="url mono" title="点击复制" on:click={() => onCopy(inst.id + ":socks", proxyURL(inst, "socks5"))}>{proxyURL(inst, "socks5")}</button>
+            <button class="btn btn-xs" on:click={() => onCopy(inst.id + ":socks", proxyURL(inst, "socks5"))}>{copied === inst.id + ":socks" ? "已复制 ✓" : "复制"}</button>
           </div>
         {/each}
       </div>
@@ -133,7 +139,7 @@
       <div class="ipair"><span class="ik">凭据加密</span><span class="iv">{config.encryptCredentials ? "已开启（Windows 凭据管理器）" : "关闭（明文存储）"}{platform.vaultSupported ? "" : " · 本平台不支持"}</span></div>
       <div class="ipair"><span class="ik">默认认证账户</span><span class="iv">{config.credentials?.find((c) => c.id === config.defaultCredentialId)?.name || "未设置"}</span></div>
       <div class="ipair"><span class="ik">上游类型分布</span><span class="iv">
-        {#each ["ssh","socks5","group"] as t}
+        {#each ["ssh","socks5","group","direct"] as t}
           {@const n = config.instances.filter((i) => i.upstream.type === t).length}
           {#if n > 0}<span class="chip">{upstreamLabel[t]} {n}</span>{/if}
         {/each}
@@ -162,11 +168,11 @@
   .empty-row { font-size: 12.5px; color: var(--muted); padding: 8px 0; }
 
   .proxies { display: flex; flex-direction: column; gap: 8px; }
-  .proxy { display: flex; align-items: center; gap: 10px; }
+  .proxy { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
   .led { width: 9px; height: 9px; border-radius: 50%; background: var(--faint); flex: none; }
   .led[data-tone="running"] { background: var(--green); box-shadow: 0 0 0 3px var(--green-soft); }
   .pname { font-size: 12.5px; font-weight: 600; min-width: 90px; }
-  .url { flex: 1; text-align: left; background: var(--input); border: 1px solid var(--border); border-radius: 8px; padding: 8px 11px; color: var(--text); font-size: 12.5px; cursor: pointer; user-select: all; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .url { flex: 1 1 220px; text-align: left; background: var(--input); border: 1px solid var(--border); border-radius: 8px; padding: 8px 11px; color: var(--text); font-size: 12.5px; cursor: pointer; user-select: all; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .url:hover { border-color: var(--accent); }
 
   .tbl { display: flex; flex-direction: column; font-size: 12.5px; }

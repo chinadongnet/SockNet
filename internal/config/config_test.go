@@ -76,6 +76,32 @@ func TestValidate_DisabledDraftAllowed(t *testing.T) {
 	}
 }
 
+func TestValidate_DirectUpstream(t *testing.T) {
+	// A direct-egress line needs no server, port, or credentials.
+	c := validCfg()
+	c.Instances[0].Upstream = UpstreamConfig{ID: "d", Type: UpstreamDirect}
+	if err := c.Validate(); err != nil {
+		t.Fatalf("direct upstream should validate, got %v", err)
+	}
+
+	// An optional egress bind IP must be a valid IP when set.
+	c.Instances[0].Upstream.LocalIP = "192.168.1.10"
+	if err := c.Validate(); err != nil {
+		t.Fatalf("direct upstream with localIP should validate, got %v", err)
+	}
+	c.Instances[0].Upstream.LocalIP = "not-an-ip"
+	if err := c.Validate(); err == nil {
+		t.Fatal("expected error for invalid localIP")
+	}
+
+	// Direct + virtual NIC is a routing loop and must be rejected.
+	c.Instances[0].Upstream.LocalIP = ""
+	c.Instances[0].Tun.Enabled = true
+	if err := c.Validate(); err == nil {
+		t.Fatal("expected error for direct upstream with TUN enabled")
+	}
+}
+
 func TestValidate_NoInstances(t *testing.T) {
 	c := Config{Version: CurrentVersion}
 	if err := c.Validate(); err == nil {

@@ -4,7 +4,7 @@ import * as App from "../../wailsjs/go/app/App";
 import { EventsOn, ClipboardSetText } from "../../wailsjs/runtime/runtime";
 import type {
   Config, InstanceStatus, TestResult, UpstreamConfig, LogEntry,
-  PlatformInfo, IPResult, SpeedResult, ExportResult, ImportResult,
+  PlatformInfo, IPResult, SpeedResult, ExportResult, ImportResult, NetInterface,
 } from "./types";
 
 export function getConfig(): Promise<Config> {
@@ -36,6 +36,9 @@ export function getRecentLogs(n: number): Promise<LogEntry[]> {
 }
 export function getPlatform(): Promise<PlatformInfo> {
   return App.GetPlatform() as Promise<PlatformInfo>;
+}
+export function listNetInterfaces(): Promise<NetInterface[]> {
+  return App.ListNetInterfaces() as Promise<NetInterface[]>;
 }
 export function getTunRoutePlan(id: string): Promise<string[]> {
   return App.GetTunRoutePlan(id) as Promise<string[]>;
