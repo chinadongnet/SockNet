@@ -5,7 +5,7 @@ import { EventsOn, ClipboardSetText } from "../../wailsjs/runtime/runtime";
 import type {
   Config, InstanceStatus, TestResult, UpstreamConfig, LogEntry,
   PlatformInfo, IPResult, SpeedResult, ExportResult, ImportResult, NetInterface,
-  FlowRecord,
+  NetAdapter, FlowRecord, UpdateInfo,
 } from "./types";
 
 export function getConfig(): Promise<Config> {
@@ -41,6 +41,9 @@ export function getPlatform(): Promise<PlatformInfo> {
 export function listNetInterfaces(): Promise<NetInterface[]> {
   return App.ListNetInterfaces() as Promise<NetInterface[]>;
 }
+export function listNetAdapters(): Promise<NetAdapter[]> {
+  return App.ListNetAdapters() as Promise<NetAdapter[]>;
+}
 export function getTunRoutePlan(id: string): Promise<string[]> {
   return App.GetTunRoutePlan(id) as Promise<string[]>;
 }
@@ -49,6 +52,21 @@ export function getPublicIP(id: string): Promise<IPResult> {
 }
 export function runSpeedTest(id: string): Promise<SpeedResult> {
   return App.RunSpeedTest(id) as Promise<SpeedResult>;
+}
+// Version + update check. GetUpdateStatus is cached (no network); CheckUpdate
+// hits the GitHub API and also emits "update:result".
+export function getVersion(): Promise<string> {
+  return App.GetVersion() as Promise<string>;
+}
+export function getUpdateStatus(): Promise<UpdateInfo> {
+  return App.GetUpdateStatus() as Promise<UpdateInfo>;
+}
+export function checkUpdate(): Promise<UpdateInfo> {
+  return App.CheckUpdate() as Promise<UpdateInfo>;
+}
+// openURL opens a link in the system browser (http/https only, enforced in Go).
+export function openURL(url: string): Promise<void> {
+  return App.OpenURL(url) as Promise<void>;
 }
 export function exportConfig(): Promise<ExportResult> {
   return App.ExportConfig() as Promise<ExportResult>;

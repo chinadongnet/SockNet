@@ -5,8 +5,8 @@
   import Dashboard from "./lib/Dashboard.svelte";
   import Stats from "./lib/Stats.svelte";
   import LogView from "./lib/LogView.svelte";
-  import { getConfig, saveConfig, startAll, stopAll, startInstance, stopInstance, getPlatform, exportConfig, importConfig } from "./lib/api";
-  import { wireEvents, hydrate, statuses, anyRunning } from "./lib/stores";
+  import { getConfig, saveConfig, startAll, stopAll, startInstance, stopInstance, getPlatform, exportConfig, importConfig, getVersion, openURL } from "./lib/api";
+  import { wireEvents, hydrate, statuses, anyRunning, updateInfo } from "./lib/stores";
   import type { Config, Instance, PlatformInfo } from "./lib/types";
 
   let config: Config = { version: 2, instances: [], logLevel: "info" };
@@ -17,8 +17,11 @@
   type View = "dashboard" | "line" | "stats" | "settings";
   let view: View = "dashboard";
 
+  let appVersion = "";
+
   onMount(async () => {
     wireEvents();
+    try { appVersion = await getVersion(); } catch (_) {}
     try { platform = await getPlatform(); } catch (_) {}
     try {
       config = await getConfig();
@@ -111,7 +114,13 @@
     <div class="brand">
       <div class="logo">S</div>
       <span class="wordmark">SockNet</span>
+      <button class="ver" on:click={() => (view = "settings")} title="当前版本 · 点击查看「关于与更新」">{appVersion || "—"}</button>
     </div>
+    {#if $updateInfo.hasUpdate}
+      <button class="newver" title="点击打开发布页下载 {$updateInfo.latest}" on:click={() => openURL($updateInfo.url || "")}>
+        有新版本 {$updateInfo.latest} ↗
+      </button>
+    {/if}
     <div class="grow"></div>
     {#if saveMsg}<span class="ok">✓ {saveMsg}</span>{/if}
     <button class="btn" class:active={view === "settings"} on:click={() => (view = view === "settings" ? "dashboard" : "settings")}>设置</button>
@@ -148,7 +157,10 @@
         {/each}
       </div>
       <button class="add" on:click={addInstance}>+ 添加线路</button>
-      <button class="add acct-entry" class:active={view === "settings"} on:click={() => (view = "settings")} title="统一管理可复用的登录凭据">⚙ 认证账户{(config.credentials?.length ?? 0) ? `（${config.credentials?.length}）` : ""}</button>
+      <button class="add acct-entry" class:active={view === "settings"} on:click={() => (view = "settings")} title="认证账户、凭据加密，以及版本与更新">
+        ⚙ 设置 · 账户{(config.credentials?.length ?? 0) ? `（${config.credentials?.length}）` : ""}
+        {#if $updateInfo.hasUpdate}<span class="dot" title="有新版本"></span>{/if}
+      </button>
     </aside>
 
     <section class="main">
@@ -196,6 +208,9 @@
   .brand { display: flex; align-items: center; gap: 10px; }
   .logo { width: 30px; height: 30px; border-radius: 9px; flex: none; background: linear-gradient(140deg, var(--accent), #8b5cf6); color: #fff; font-weight: 800; font-size: 16px; display: grid; place-items: center; }
   .wordmark { font-size: 16px; font-weight: 700; letter-spacing: 0.3px; }
+  .ver { background: transparent; border: 1px solid var(--border); border-radius: 6px; color: var(--faint); font-size: 10.5px; padding: 1px 6px; cursor: pointer; }
+  .ver:hover { border-color: var(--accent); color: var(--accent); }
+  .newver { background: var(--accent-soft); border: 1px solid var(--accent); color: var(--accent); border-radius: 8px; font-size: 11.5px; font-weight: 600; padding: 4px 10px; cursor: pointer; margin-left: 10px; }
   .grow { flex: 1; }
   .ok { color: var(--green); font-size: 12px; }
   .btn.active { border-color: var(--accent); color: var(--accent); }
@@ -241,6 +256,7 @@
   }
   .add:hover { border-color: var(--accent); color: var(--accent); }
   .acct-entry { margin-top: 4px; }
+  .dot { display: inline-block; width: 7px; height: 7px; border-radius: 50%; background: var(--accent); margin-left: 4px; vertical-align: middle; }
   .acct-entry.active { border-color: var(--accent); color: var(--accent); border-style: solid; background: var(--accent-soft); }
 
   .main { flex: 1; overflow-y: auto; scrollbar-gutter: stable; padding: 20px 22px; min-width: 0; }

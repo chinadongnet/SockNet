@@ -65,7 +65,17 @@ lines individually; once a line is up it shows its **public exit IP** and can be
   simultaneously. Route takeover can be automatic or manual.
 - **Public exit IP display + speed test** (download Mbps / latency), per line.
 - **Dashboard** — config overview, per-line network status and exit IP, plus the
-  **copyable local proxy addresses** (copy button, or select + Ctrl+C).
+  **copyable local proxy addresses** (copy button, or select + Ctrl+C). Also:
+  - **Local NIC list** — every adapter on this machine with its IPv4/IPv6
+    addresses (CIDR form); click an address to copy. Down and loopback adapters
+    are listed too, flagged as such.
+  - **Speed-test all** — tests every running line in turn (sequentially, so the
+    lines don't compete for the same uplink), reporting download Mbps and
+    latency; single lines can be tested individually.
+  - **Copy all proxies** — optionally substitute a local NIC's IP for the host
+    (default keeps each line's own listen address) and pick HTTP / SOCKS5 /
+    both. Lines that don't listen on `0.0.0.0` are flagged, since the
+    substituted address won't be reachable from other machines.
 - **Statistics** — live aggregates over running lines: total-traffic KPIs,
   per-line traffic share, upstream-type distribution, and a per-line breakdown.
 - **Detail statistics (opt-in, off by default)** — records one row per
@@ -80,6 +90,16 @@ lines individually; once a line is up it shows its **public exit IP** and can be
   services, alternate IPs, etc. Disabled lines save as **drafts** (no credentials
   required yet), so you can keep a server address book and fill it in over time.
 - **Portable config** — `config.json` lives next to the exe and travels with it.
+- **Version badge + update check** — the title bar shows the running version; at
+  startup (optional) SockNet asks the GitHub Releases API for the newest version
+  and, if there is one, highlights it in the title bar with a one-click link to
+  the download page. Settings → "关于与更新" also checks on demand and shows the
+  release notes.
+- **System tray (Windows)** — closing the window minimizes to the notification
+  area and proxies keep running in the background. The tray menu mirrors each
+  line's live state (running/stopped + listen address, refreshed ~1/s); click a
+  line to start/stop it, plus Start All / Stop All / Show Window / Quit. A
+  single click on the icon restores the main window.
 
 ## UI
 
@@ -107,6 +127,8 @@ internal/
   config/          Config schema / validation / portable persistence / credential sealing
   secrets/         OS credential vault (Windows Credential Manager, advapi32 Cred*)
   logging/         Bounded ring buffer + per-line prefixing
+  version/         Build version (overridable via -ldflags) + semver comparison
+  update/          GitHub Releases check (read-only: never downloads or installs)
 app/               Wails binding layer + event adapter (the only Wails dependency)
 frontend/          Svelte + TypeScript UI
 cmd/mocksocks5/    Test-only local SOCKS5 server
@@ -208,6 +230,7 @@ Common fields:
 | `listen.host` | `127.0.0.1` (local only) / `0.0.0.0` (LAN) / a specific interface IP |
 | `listen.auth` | Local proxy auth; `null` = off. Shared by HTTP and SOCKS5 |
 | `detailStats` | Detail-statistics switch, default `false` (root-level, global) |
+| `disableUpdateCheck` | Skip the startup GitHub release check, default `false` (root-level) |
 
 **Export / import**: the "导出" (Export) button in the top bar writes the current
 config to a JSON file (with plaintext credentials — a full backup, keep it
@@ -260,6 +283,28 @@ the config (including disabled ones), so lines that aren't running will report
   backend ring as well as the view.
 - SSH host keys are not verified by default (a warning is logged); provide a
   `SHA256:` fingerprint to prevent MITM.
+- **Update check** — one anonymous HTTPS GET at startup to GitHub's public
+  Releases API ([GitHub REST API ·
+  Releases](https://docs.github.com/rest/releases/releases#get-the-latest-release)):
+
+  ```
+  GET https://api.github.com/repos/chinadongnet/SockNet/releases/latest
+  Accept: application/vnd.github+json
+  User-Agent: SockNet/<version>
+  ```
+
+  It reads only `tag_name`, `html_url`, `body` (release notes, truncated to 4000
+  chars) and `published_at`, then compares the tag with this build's version.
+  **Nothing about your configuration, lines, or usage is uploaded**, and no token
+  is sent (anonymous requests are rate-limited by GitHub to 60/hour per source
+  IP; this app makes at most one per launch). GitHub sees only what any HTTP
+  request reveals: source IP and the User-Agent above. The check is read-only and
+  **never downloads or installs anything** — upgrading means following the link
+  and doing it yourself. The request does not go through SockNet's own proxy
+  lines — it uses Go's default transport, so it honours `HTTP_PROXY` /
+  `HTTPS_PROXY` and is otherwise a direct connection. Turn it off in Settings → "关于与更新" (config field
+  `disableUpdateCheck`); the manual check stays available either way. The
+  endpoint is defined in [`internal/update/update.go`](internal/update/update.go).
 
 ## Roadmap
 

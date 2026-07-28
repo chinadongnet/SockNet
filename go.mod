@@ -3,6 +3,7 @@ module github.com/chinadong/socknet
 go 1.25.0
 
 require (
+	github.com/energye/systray v1.0.3
 	github.com/things-go/go-socks5 v0.1.1
 	github.com/wailsapp/wails/v2 v2.13.0
 	github.com/xjasonlyu/tun2socks/v2 v2.6.0

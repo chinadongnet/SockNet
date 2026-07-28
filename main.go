@@ -14,8 +14,13 @@ import (
 //go:embed all:frontend/dist
 var assets embed.FS
 
+// trayIcon is the ICO shown in the system notification area (Windows).
+//
+//go:embed build/windows/icon.ico
+var trayIcon []byte
+
 func main() {
-	a, err := app.New()
+	a, err := app.New(trayIcon)
 	if err != nil {
 		log.Fatalf("init app: %v", err)
 	}
@@ -29,8 +34,9 @@ func main() {
 		AssetServer: &assetserver.Options{
 			Assets: assets,
 		},
-		OnStartup:  a.Startup,
-		OnShutdown: a.Shutdown,
+		OnStartup:     a.Startup,
+		OnShutdown:    a.Shutdown,
+		OnBeforeClose: a.BeforeClose,
 		Bind: []interface{}{
 			a,
 		},

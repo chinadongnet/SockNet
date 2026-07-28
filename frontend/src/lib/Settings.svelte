@@ -1,8 +1,26 @@
 <script lang="ts">
   import type { Config, Credential, PlatformInfo } from "./types";
+  import { checkUpdate, openURL } from "./api";
+  import { updateInfo } from "./stores";
 
   export let config: Config;
   export let platform: PlatformInfo;
+
+  // Where to send the user when there is no release URL to open yet.
+  const releasesPage = "https://github.com/chinadongnet/SockNet/releases/latest";
+
+  let checking = false;
+  async function onCheckUpdate() {
+    checking = true;
+    try { updateInfo.set(await checkUpdate()); }
+    catch (e) { updateInfo.update((u) => ({ ...u, error: String(e) })); }
+    finally { checking = false; }
+  }
+  function localTime(iso?: string): string {
+    if (!iso) return "";
+    const t = new Date(iso);
+    return Number.isNaN(t.getTime()) ? "" : t.toLocaleString();
+  }
 
   // Ensure the arrays exist so binding is stable.
   $: if (!config.credentials) config.credentials = [];
@@ -46,7 +64,12 @@
 
 <div class="settings">
   <div class="shead">
-    <h2>认证账户</h2>
+    <h2>设置</h2>
+    <p class="sub">认证账户、凭据加密，以及版本与更新。</p>
+  </div>
+
+  <div class="seclabel">
+    <h3>认证账户</h3>
     <p class="sub">统一维护可复用的登录凭据（用户名 + 密码 / 证书）。在配置线路时下拉选用，改一处、多线路生效。</p>
   </div>
 
@@ -105,6 +128,34 @@
     </section>
   </div>
 
+  <section class="about">
+    <div class="ahead"><h3>关于与更新</h3></div>
+    <div class="arow">
+      <span class="cur">当前版本 <b class="mono">{$updateInfo.current || "—"}</b></span>
+      <button class="btn" on:click={onCheckUpdate} disabled={checking}>{checking ? "检查中…" : "检查更新"}</button>
+      <button class="btn" on:click={() => openURL($updateInfo.url || releasesPage)}>发布页 ↗</button>
+    </div>
+
+    {#if $updateInfo.hasUpdate}
+      <div class="upd new">
+        发现新版本 <b>{$updateInfo.latest}</b>
+        {#if $updateInfo.publishedAt}<span class="dim">· 发布于 {localTime($updateInfo.publishedAt)}</span>{/if}
+        <button class="btn btn-primary btn-xs" on:click={() => openURL($updateInfo.url || releasesPage)}>前往下载</button>
+      </div>
+      {#if $updateInfo.notes}<pre class="notes">{$updateInfo.notes}</pre>{/if}
+    {:else if $updateInfo.error}
+      <div class="upd bad">检查更新失败：{$updateInfo.error}</div>
+    {:else if $updateInfo.checkedAt}
+      <div class="upd ok">已是最新版本<span class="dim"> · 检查于 {localTime($updateInfo.checkedAt)}</span></div>
+    {/if}
+
+    <label class="cline" title="启动时向 GitHub 查询一次最新发布版本；不会上传任何配置信息">
+      <input type="checkbox" checked={!config.disableUpdateCheck}
+             on:change={(e) => (config.disableUpdateCheck = !e.currentTarget.checked)} />
+      <span>启动时自动检查新版本（向 GitHub 发起一次请求）</span>
+    </label>
+  </section>
+
   <div class="foot">
     {#if platform.vaultSupported}
       <label class="cline enc" title="开启后，账户与线路的密码/私钥写入 Windows 凭据管理器，config.json 仅保留占位符">
@@ -119,6 +170,8 @@
 <style>
   .settings { display: flex; flex-direction: column; gap: 16px; max-width: 720px; }
   .shead h2 { font-size: 18px; font-weight: 700; margin: 0 0 4px; }
+  .seclabel { margin-bottom: -6px; }
+  .seclabel h3 { font-size: 14px; font-weight: 700; margin: 0 0 3px; }
   .sub { font-size: 12.5px; color: var(--muted); margin: 0; line-height: 1.5; }
 
   .cols { display: flex; gap: 16px; align-items: flex-start; }
@@ -148,6 +201,20 @@
   .cline input { width: auto; }
   .note { font-size: 11.5px; color: var(--amber); background: var(--amber-soft); border: 1px solid rgba(251,191,36,0.3); border-radius: 8px; padding: 7px 10px; margin-bottom: 12px; }
   .empty { display: flex; flex-direction: column; align-items: flex-start; gap: 12px; color: var(--muted); font-size: 13px; padding: 12px 0; }
+
+  .about { background: var(--card); border: 1px solid var(--border); border-radius: var(--radius); box-shadow: var(--shadow); padding: 14px 16px; }
+  .ahead h3 { font-size: 14px; font-weight: 700; margin: 0 0 10px; }
+  .arow { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+  .cur { font-size: 12.5px; color: var(--muted); margin-right: 4px; }
+  .cur b { color: var(--text); }
+  .upd { font-size: 12.5px; margin-top: 10px; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .upd.new { color: var(--accent); }
+  .upd.ok { color: var(--green); }
+  .upd.bad { color: var(--red); }
+  .dim { color: var(--faint); font-weight: 400; }
+  .notes { margin: 8px 0 0; padding: 10px 12px; background: var(--input); border: 1px solid var(--border); border-radius: 8px; font-size: 11.5px; line-height: 1.55; color: var(--muted); max-height: 220px; overflow: auto; white-space: pre-wrap; word-break: break-word; }
+  .about .cline { margin-top: 12px; justify-content: flex-start; gap: 8px; }
+  .about .cline span { font-size: 12.5px; color: var(--text); }
 
   .foot { border-top: 1px solid var(--border); padding-top: 12px; display: flex; flex-direction: column; gap: 6px; }
   .enc { max-width: 420px; }

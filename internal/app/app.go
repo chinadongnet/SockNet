@@ -11,8 +11,13 @@ import (
 	"net/http"
 	"net/url"
 	"runtime"
+	"sort"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
+
+	wailsruntime "github.com/wailsapp/wails/v2/pkg/runtime"
 
 	"github.com/chinadong/socknet/internal/config"
 	"github.com/chinadong/socknet/internal/core"
@@ -20,6 +25,9 @@ import (
 	"github.com/chinadong/socknet/internal/core/tunstack"
 	"github.com/chinadong/socknet/internal/engine"
 	"github.com/chinadong/socknet/internal/logging"
+	"github.com/chinadong/socknet/internal/tray"
+	"github.com/chinadong/socknet/internal/update"
+	"github.com/chinadong/socknet/internal/version"
 )
 
 // publicIPEndpoint is queried (through a proxy) to report the exit IP.
@@ -33,35 +41,140 @@ type App struct {
 	log        *logging.Ring
 	supervisor *engine.Supervisor
 	events     *eventEmitter
+
+	// updateMu guards lastUpdate, the cached result of the most recent release
+	// check. The startup check runs in the background, so the frontend reads the
+	// result here (GetUpdateStatus) instead of racing the event that announces it.
+	updateMu   sync.Mutex
+	lastUpdate UpdateInfo
+
+	// trayMu guards sysTray, which is created in Startup but read by the
+	// supervisor's status ticker goroutine (pushStatus). quitting flips when the
+	// user picks 退出 in the tray menu, so BeforeClose lets that close through
+	// instead of hiding the window again.
+	trayMu   sync.Mutex
+	sysTray  *tray.Tray
+	trayIcon []byte
+	quitting atomic.Bool
 }
 
 // New constructs the App with its config store, log ring, and supervisor.
-func New() (*App, error) {
+// trayIcon is the ICO shown in the system tray (may be nil to skip the icon).
+func New(trayIcon []byte) (*App, error) {
 	store, err := config.NewStore()
 	if err != nil {
 		return nil, err
 	}
 	log := logging.NewRing(1000)
 	ev := newEventEmitter(log)
-	a := &App{store: store, log: log, events: ev}
-	a.supervisor = engine.NewSupervisor(log, ev.instances)
+	a := &App{store: store, log: log, events: ev, trayIcon: trayIcon}
+	a.supervisor = engine.NewSupervisor(log, a.pushStatus)
 	return a, nil
+}
+
+// pushStatus fans the supervisor's aggregated status out to the frontend
+// (event) and to the tray menu.
+func (a *App) pushStatus(status []engine.InstanceStatus) {
+	a.events.instances(status)
+	a.trayMu.Lock()
+	t := a.sysTray
+	a.trayMu.Unlock()
+	if t != nil {
+		t.Update(status)
+	}
 }
 
 // Startup is called by Wails once the runtime context is ready.
 func (a *App) Startup(ctx context.Context) {
 	a.ctx = ctx
 	a.events.bind(ctx)
+	autoCheck := true
 	if cfg, err := a.store.Load(); err == nil {
 		a.supervisor.SetConfig(cfg)
 		a.supervisor.DetailLog().SetEnabled(cfg.DetailStats)
+		autoCheck = !cfg.DisableUpdateCheck
 	}
-	a.log.Info("SockNet ready")
+	t := tray.Start(a.trayIcon, version.Display(), tray.Actions{
+		ShowWindow: a.showWindow,
+		Quit:       a.quitFromTray,
+		StartAll:   func() { _ = a.StartAll() },
+		StopAll:    func() { _ = a.StopAll() },
+		Toggle:     a.toggleInstance,
+	})
+	a.trayMu.Lock()
+	a.sysTray = t
+	a.trayMu.Unlock()
+	if t.Active() {
+		a.log.Info("系统托盘已启用：关闭窗口将最小化到托盘，托盘菜单可查看节点状态并启停")
+	}
+	a.log.Info("SockNet " + version.Display() + " ready")
+	if autoCheck {
+		// Off the startup path: a slow or unreachable GitHub must not delay the
+		// window. The result is cached for GetUpdateStatus and announced by event.
+		go a.CheckUpdate()
+	}
 }
 
 // Shutdown is called by Wails on quit; it stops everything cleanly.
 func (a *App) Shutdown(ctx context.Context) {
+	a.trayMu.Lock()
+	t := a.sysTray
+	a.trayMu.Unlock()
+	if t != nil {
+		t.Stop()
+	}
 	a.supervisor.Shutdown()
+}
+
+// BeforeClose intercepts the window's close button: while the tray icon is
+// active the window only hides to the tray (returns true = prevent close).
+// Quitting from the tray menu, or running on a platform without a tray,
+// closes for real.
+func (a *App) BeforeClose(ctx context.Context) bool {
+	a.trayMu.Lock()
+	t := a.sysTray
+	a.trayMu.Unlock()
+	if a.quitting.Load() || t == nil || !t.Active() {
+		return false
+	}
+	wailsruntime.WindowHide(ctx)
+	return true
+}
+
+// showWindow restores the main window from the tray.
+func (a *App) showWindow() {
+	if a.ctx == nil {
+		return
+	}
+	wailsruntime.WindowShow(a.ctx)
+	wailsruntime.WindowUnminimise(a.ctx)
+}
+
+// quitFromTray really exits: runtime.Quit posts a window close, so the
+// quitting flag tells BeforeClose to let it through.
+func (a *App) quitFromTray() {
+	a.quitting.Store(true)
+	if a.ctx != nil {
+		wailsruntime.Quit(a.ctx)
+	}
+}
+
+// toggleInstance flips one instance between running and stopped (tray click).
+func (a *App) toggleInstance(id string) {
+	state, _, ok := a.supervisor.InstanceState(id)
+	if !ok {
+		return
+	}
+	switch state {
+	case core.StateRunning, core.StateStarting:
+		if err := a.StopInstance(id); err != nil {
+			a.log.Warn("托盘停止节点失败: " + err.Error())
+		}
+	default:
+		if err := a.StartInstance(id); err != nil {
+			a.log.Warn("托盘启动节点失败: " + err.Error())
+		}
+	}
 }
 
 // GetConfig returns the persisted configuration (defaults on first run) and
@@ -188,6 +301,83 @@ func (a *App) TestUpstream(u config.UpstreamConfig) TestResult {
 	return TestResult{OK: true, LatencyMs: time.Since(start).Milliseconds()}
 }
 
+// GetVersion returns this build's version ("v0.3.0") for the UI's version badge.
+func (a *App) GetVersion() string { return version.Display() }
+
+// GetUpdateStatus returns the cached result of the last release check without
+// touching the network. Before any check has run it reports only the current
+// version (CheckedAt empty), which is what the UI shows on start.
+func (a *App) GetUpdateStatus() UpdateInfo {
+	a.updateMu.Lock()
+	defer a.updateMu.Unlock()
+	info := a.lastUpdate
+	info.Current = version.Display()
+	return info
+}
+
+// notesLimit caps the release body kept in memory / sent to the UI; the full
+// text lives on the release page the user opens.
+const notesLimit = 4000
+
+// CheckUpdate queries GitHub for the latest release and compares it with this
+// build. It never fails the caller: a network or API problem comes back in
+// UpdateInfo.Error. The result is cached (GetUpdateStatus) and emitted as
+// "update:result" so a background check reaches an already-loaded UI.
+func (a *App) CheckUpdate() UpdateInfo {
+	info := UpdateInfo{Current: version.Display(), CheckedAt: time.Now().Format(time.RFC3339)}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	rel, err := update.Checker{}.Latest(ctx)
+	if err != nil {
+		info.Error = err.Error()
+		info.URL = update.ReleasesPage
+		a.log.Warn("检查更新失败: " + err.Error())
+	} else {
+		info.Latest = rel.Tag
+		info.HasUpdate = version.IsNewer(version.Version, rel.Tag)
+		info.URL = rel.URL
+		if info.URL == "" {
+			info.URL = update.ReleasesPage
+		}
+		info.Notes = rel.Notes
+		if len(info.Notes) > notesLimit {
+			info.Notes = info.Notes[:notesLimit] + "…"
+		}
+		if !rel.PublishedAt.IsZero() {
+			info.PublishedAt = rel.PublishedAt.Format(time.RFC3339)
+		}
+		if info.HasUpdate {
+			a.log.Info(fmt.Sprintf("有新版本 %s 可用（当前 %s）", rel.Tag, version.Display()))
+		} else {
+			a.log.Debug("已是最新版本 " + version.Display())
+		}
+	}
+
+	a.updateMu.Lock()
+	a.lastUpdate = info
+	a.updateMu.Unlock()
+	a.events.emit(evtUpdate, info)
+	return info
+}
+
+// OpenURL opens a link in the user's default browser. Only http(s) is allowed —
+// the URL reaches here from the UI, and other schemes can launch local handlers.
+func (a *App) OpenURL(raw string) error {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil {
+		return err
+	}
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return fmt.Errorf("refusing to open non-http(s) URL")
+	}
+	if a.ctx == nil {
+		return fmt.Errorf("runtime not ready")
+	}
+	wailsruntime.BrowserOpenURL(a.ctx, u.String())
+	return nil
+}
+
 // GetRecentLogs returns up to n most-recent log entries for the log pane.
 func (a *App) GetRecentLogs(n int) []core.LogEntry {
 	return a.log.Recent(n)
@@ -236,6 +426,61 @@ func (a *App) ListNetInterfaces() []NetInterface {
 		out = append(out, v4...)
 		out = append(out, v6...)
 	}
+	return out
+}
+
+// ListNetAdapters enumerates every local network adapter with its addresses for
+// the dashboard's NIC panel. Unlike ListNetInterfaces it keeps down and loopback
+// adapters (flagged, not hidden) so the list mirrors what the OS reports; up
+// adapters that have an address are sorted first.
+func (a *App) ListNetAdapters() []NetAdapter {
+	out := []NetAdapter{}
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		return out
+	}
+	for _, ifc := range ifaces {
+		ad := NetAdapter{
+			Name:     ifc.Name,
+			Index:    ifc.Index,
+			MAC:      ifc.HardwareAddr.String(),
+			MTU:      ifc.MTU,
+			Up:       ifc.Flags&net.FlagUp != 0,
+			Loopback: ifc.Flags&net.FlagLoopback != 0,
+			IPv4:     []string{},
+			IPv6:     []string{},
+		}
+		addrs, err := ifc.Addrs()
+		if err == nil {
+			for _, x := range addrs {
+				ipnet, ok := x.(*net.IPNet)
+				if !ok {
+					continue
+				}
+				ones, _ := ipnet.Mask.Size()
+				s := fmt.Sprintf("%s/%d", ipnet.IP.String(), ones)
+				if ipnet.IP.To4() != nil {
+					ad.IPv4 = append(ad.IPv4, s)
+				} else {
+					ad.IPv6 = append(ad.IPv6, s)
+				}
+			}
+		}
+		out = append(out, ad)
+	}
+	// Rank: addressed & up first, then up without address, then the rest —
+	// keeping OS order within each rank so adapter indexes stay predictable.
+	rank := func(ad NetAdapter) int {
+		switch {
+		case ad.Up && len(ad.IPv4)+len(ad.IPv6) > 0:
+			return 0
+		case ad.Up:
+			return 1
+		default:
+			return 2
+		}
+	}
+	sort.SliceStable(out, func(i, j int) bool { return rank(out[i]) < rank(out[j]) })
 	return out
 }
 
