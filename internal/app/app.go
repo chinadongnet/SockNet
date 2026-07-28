@@ -532,7 +532,9 @@ func (a *App) RunSpeedTest(id string) SpeedResult {
 	if resp, err := client.Get("https://www.gstatic.com/generate_204"); err == nil {
 		io.Copy(io.Discard, resp.Body)
 		resp.Body.Close()
-		latencyMs = time.Since(start).Milliseconds()
+		if resp.StatusCode < 300 {
+			latencyMs = time.Since(start).Milliseconds()
+		}
 	}
 
 	const wantBytes = 20_000_000
@@ -542,6 +544,11 @@ func (a *App) RunSpeedTest(id string) SpeedResult {
 		return SpeedResult{LatencyMs: latencyMs, Error: err.Error()}
 	}
 	defer resp.Body.Close()
+	// A 403/429/5xx still "succeeds" as a GET; timing the error page would
+	// report a tiny but plausible-looking Mbps instead of a failure.
+	if resp.StatusCode != http.StatusOK {
+		return SpeedResult{LatencyMs: latencyMs, Error: fmt.Sprintf("speed.cloudflare.com returned HTTP %d", resp.StatusCode)}
+	}
 	n, err := io.Copy(io.Discard, resp.Body)
 	elapsed := time.Since(dlStart).Seconds()
 	if err != nil && n == 0 {
