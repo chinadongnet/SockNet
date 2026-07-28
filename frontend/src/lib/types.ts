@@ -68,7 +68,23 @@ export interface Config {
   defaultCredentialId?: string;
   encryptCredentials?: boolean;
   detailStats?: boolean;
+  // disableUpdateCheck: skip the automatic GitHub release check at startup
+  // (stored inverted so the check is on by default).
+  disableUpdateCheck?: boolean;
   vaultNamespace?: string;
+}
+
+// UpdateInfo is the result of a GitHub release check. `current` is always set;
+// `checkedAt` is empty until a check has run.
+export interface UpdateInfo {
+  current: string;
+  latest?: string;
+  hasUpdate: boolean;
+  url?: string;
+  notes?: string;
+  publishedAt?: string;
+  checkedAt?: string;
+  error?: string;
 }
 
 // FlowRecord is one connection in the opt-in detail statistics log. `ip` is empty
@@ -159,6 +175,19 @@ export interface ImportResult {
 export interface NetInterface {
   name: string;
   ip: string;
+}
+
+// NetAdapter is one local adapter with all of its addresses (dashboard NIC panel).
+// Addresses are in CIDR form, e.g. "192.168.21.150/24".
+export interface NetAdapter {
+  name: string;
+  index: number;
+  mac: string;
+  mtu: number;
+  up: boolean;
+  loopback: boolean;
+  ipv4: string[];
+  ipv6: string[];
 }
 
 export interface LogEntry {

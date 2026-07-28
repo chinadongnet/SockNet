@@ -49,6 +49,14 @@ type Config struct {
 	// kept only in a bounded in-memory ring and never written to disk.
 	DetailStats bool `json:"detailStats,omitempty"`
 
+	// DisableUpdateCheck turns off the automatic "is there a newer release?"
+	// check at startup. The check is a single HTTPS GET to the GitHub releases
+	// API; it uploads nothing about this machine or its configuration beyond
+	// what any HTTP request reveals (source IP, user agent). Stored inverted so
+	// the check stays on for configs written before this field existed; the
+	// Settings page always offers a manual check regardless.
+	DisableUpdateCheck bool `json:"disableUpdateCheck,omitempty"`
+
 	// VaultNamespace scopes this config's credential-vault entries so two
 	// portable copies/profiles never collide or prune each other's secrets. It
 	// is generated once when encryption is first enabled and travels in the file

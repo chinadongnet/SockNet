@@ -15,6 +15,7 @@ import (
 const (
 	evtInstances = "instances:update" // aggregated per-instance status
 	evtLog       = "proxy:log"        // live log entries
+	evtUpdate    = "update:result"    // release-check result (startup or manual)
 )
 
 // eventEmitter forwards backend updates to the Wails runtime. Until the runtime

@@ -1,8 +1,8 @@
 <script lang="ts">
-  import { createEventDispatcher } from "svelte";
-  import type { Config, Instance, InstanceStatus, PlatformInfo, IPResult } from "./types";
+  import { createEventDispatcher, onMount } from "svelte";
+  import type { Config, Instance, InstanceStatus, PlatformInfo, IPResult, SpeedResult, NetAdapter } from "./types";
   import { statuses } from "./stores";
-  import { copyText, getPublicIP } from "./api";
+  import { copyText, getPublicIP, runSpeedTest, listNetAdapters } from "./api";
   import { bytes, uptime } from "./format";
 
   export let config: Config;
@@ -27,17 +27,87 @@
   $: tunUp = $statuses.filter((s) => s.tunRunning).length;
   $: accountCount = config.credentials?.length ?? 0;
 
+  // Local adapters, for the NIC panel and the copy-with-this-IP picker.
+  let adapters: NetAdapter[] = [];
+  let adaptersErr = "";
+  let loadingAdapters = false;
+  async function loadAdapters() {
+    loadingAdapters = true; adaptersErr = "";
+    try { adapters = await listNetAdapters(); }
+    catch (e) { adaptersErr = String(e); }
+    finally { loadingAdapters = false; }
+  }
+  onMount(loadAdapters);
+
+  // Addresses offered as a host replacement when copying. Loopback adapters are
+  // skipped (127.0.0.1 is already the default rendering) and so are link-local
+  // addresses, which no client outside this machine can reach.
+  const linkLocal = (ip: string) => ip.startsWith("169.254.") || ip.toLowerCase().startsWith("fe80:");
+  $: hostChoices = adapters
+    .filter((a) => a.up && !a.loopback)
+    .flatMap((a) => [...a.ipv4, ...a.ipv6].map((cidr) => ({ ip: cidr.split("/")[0], nic: a.name })))
+    .filter((c) => !linkLocal(c.ip));
+  // "" = keep each line's own listen address.
+  let hostOverride = "";
+  // A line only answers on an overridden IP if it binds all addresses.
+  function bindsAll(inst: Instance): boolean {
+    return inst.listen.host === "0.0.0.0" || inst.listen.host === "::" || inst.listen.host === "";
+  }
+  $: overrideWarn = hostOverride !== "" && runningInstances.some((i) => !bindsAll(i));
+
   // The deployed proxy endpoint for a line (host:port with optional auth). The
   // same port speaks both protocols; scheme just labels the URL for the client.
-  function proxyURL(inst: Instance, scheme: "http" | "socks5" = "http"): string {
+  function proxyURL(inst: Instance, scheme: "http" | "socks5" = "http", override = hostOverride): string {
     // Unspecified bind addresses aren't connectable — show the matching loopback.
-    let host = inst.listen.host;
-    if (host === "0.0.0.0") host = "127.0.0.1";
+    let host = override || inst.listen.host;
+    if (host === "0.0.0.0" || host === "") host = "127.0.0.1";
     else if (host === "::") host = "::1";
     // IPv6 literals must be bracketed to form a valid URL host.
     if (host.includes(":")) host = `[${host}]`;
     const auth = inst.listen.auth ? `${inst.listen.auth.username}:${inst.listen.auth.password}@` : "";
     return `${scheme}://${auth}${host}:${inst.listen.port}`;
+  }
+
+  // Which scheme(s) the "copy all" button emits.
+  let copyScheme: "http" | "socks5" | "both" = "http";
+  function urlsFor(inst: Instance): string[] {
+    if (copyScheme === "both") return [proxyURL(inst, "http"), proxyURL(inst, "socks5")];
+    return [proxyURL(inst, copyScheme)];
+  }
+  async function copyAll() {
+    const text = runningInstances.flatMap(urlsFor).join("\n");
+    if (!text) return;
+    await onCopy("__all__", text);
+  }
+
+  // Speed test: latency + download per line. Run sequentially so the lines don't
+  // compete for the same uplink and report each other's contention as slowness.
+  let speeds: Record<string, { loading?: boolean; r?: SpeedResult; err?: string }> = {};
+  let testingAll = false, testDone = 0, testTotal = 0, cancelTests = false;
+  async function testOne(id: string) {
+    speeds[id] = { loading: true }; speeds = speeds;
+    try {
+      const r = await runSpeedTest(id);
+      speeds[id] = r.error && !r.downloadMbps ? { err: r.error } : { r };
+    } catch (e) { speeds[id] = { err: String(e) }; }
+    speeds = speeds;
+  }
+  // Narrowed accessor for the template (guarded by `speeds[id]?.r`).
+  function speedOf(id: string): SpeedResult {
+    return speeds[id]?.r ?? { downloadMbps: 0, latencyMs: 0, bytes: 0 };
+  }
+  async function testAll() {
+    if (testingAll) { cancelTests = true; return; }
+    const list = runningInstances.map((i) => i.id);
+    testingAll = true; cancelTests = false; testDone = 0; testTotal = list.length;
+    speeds = {};
+    try {
+      for (const id of list) {
+        if (cancelTests) break;
+        await testOne(id);
+        testDone++;
+      }
+    } finally { testingAll = false; cancelTests = false; }
   }
   function upstreamText(inst: Instance): string {
     if (inst.upstream.type === "group") {
@@ -85,21 +155,95 @@
     <div class="kpi"><span class="kv">{tunUp}</span><span class="kl">全局网卡运行中</span></div>
   </div>
 
+  <!-- 本机网卡 -->
+  <section class="card">
+    <div class="chead">
+      <h3>本机网卡</h3>
+      <span class="hint">当前设备的网卡与 IP 地址；点 IP 即复制
+        <button class="btn btn-xs" on:click={loadAdapters} disabled={loadingAdapters}>{loadingAdapters ? "刷新中…" : "刷新"}</button>
+      </span>
+    </div>
+    {#if adaptersErr}
+      <div class="empty-row err">读取网卡失败：{adaptersErr}</div>
+    {:else if adapters.length === 0}
+      <div class="empty-row">{loadingAdapters ? "读取中…" : "没有检测到网卡。"}</div>
+    {:else}
+      <div class="nics">
+        {#each adapters as ad (ad.index + ":" + ad.name)}
+          <div class="nic" class:down={!ad.up}>
+            <span class="led" data-tone={ad.up ? "running" : ""}></span>
+            <span class="nname" title={`#${ad.index}${ad.mac ? " · " + ad.mac : ""} · MTU ${ad.mtu}`}>
+              {ad.name}
+              {#if ad.loopback}<span class="tag">回环</span>{/if}
+              {#if !ad.up}<span class="tag">未启用</span>{/if}
+            </span>
+            <span class="naddrs">
+              {#each [...ad.ipv4, ...ad.ipv6] as cidr}
+                {@const ip = cidr.split("/")[0]}
+                <button class="ipchip mono" title="点击复制 {ip}" on:click={() => onCopy("nic:" + cidr, ip)}>
+                  {copied === "nic:" + cidr ? "已复制 ✓" : cidr}
+                </button>
+              {:else}
+                <span class="dim">无地址</span>
+              {/each}
+            </span>
+          </div>
+        {/each}
+      </div>
+    {/if}
+  </section>
+
   <!-- 部署的代理 -->
   <section class="card">
     <div class="chead"><h3>部署的代理</h3><span class="hint">同一端口同时支持 HTTP 与 SOCKS5，按客户端需要选一种地址；点地址即复制</span></div>
     {#if runningInstances.length === 0}
       <div class="empty-row">没有正在运行的线路。启动某条线路后，其本机代理地址会显示在这里。</div>
     {:else}
+      <div class="ptools">
+        <label class="tool">地址
+          <select bind:value={hostOverride}>
+            <option value="">线路监听地址（默认）</option>
+            {#each hostChoices as c}
+              <option value={c.ip}>{c.ip} · {c.nic}</option>
+            {/each}
+          </select>
+        </label>
+        <label class="tool">复制协议
+          <select bind:value={copyScheme}>
+            <option value="http">HTTP</option>
+            <option value="socks5">SOCKS5</option>
+            <option value="both">两种都要</option>
+          </select>
+        </label>
+        <button class="btn btn-xs" on:click={copyAll}>{copied === "__all__" ? "已复制 ✓" : `复制全部（${runningInstances.length}）`}</button>
+        <div class="grow"></div>
+        <button class="btn btn-xs" on:click={testAll}>
+          {testingAll ? `测速中 ${testDone}/${testTotal}（点击停止）` : "一键测速"}
+        </button>
+      </div>
+      {#if overrideWarn}
+        <div class="warn">部分线路只监听了指定地址（非 0.0.0.0），换成网卡 IP 后其它设备仍连不上；请在线路设置里把监听地址改为 0.0.0.0。</div>
+      {/if}
       <div class="proxies">
         {#each runningInstances as inst (inst.id)}
           <div class="proxy">
             <span class="led" data-tone="running"></span>
-            <span class="pname">{inst.name || inst.id}</span>
+            <span class="pname">
+              {inst.name || inst.id}
+              {#if hostOverride && !bindsAll(inst)}<span class="tag warn-tag" title="该线路只监听 {inst.listen.host}，此地址可能连不上">⚠</span>{/if}
+            </span>
             <button class="url mono" title="点击复制" on:click={() => onCopy(inst.id + ":http", proxyURL(inst))}>{proxyURL(inst)}</button>
             <button class="btn btn-xs" on:click={() => onCopy(inst.id + ":http", proxyURL(inst))}>{copied === inst.id + ":http" ? "已复制 ✓" : "复制"}</button>
             <button class="url mono" title="点击复制" on:click={() => onCopy(inst.id + ":socks", proxyURL(inst, "socks5"))}>{proxyURL(inst, "socks5")}</button>
             <button class="btn btn-xs" on:click={() => onCopy(inst.id + ":socks", proxyURL(inst, "socks5"))}>{copied === inst.id + ":socks" ? "已复制 ✓" : "复制"}</button>
+            <span class="speed">
+              {#if speeds[inst.id]?.loading}<span class="dim">测速中…</span>
+              {:else if speeds[inst.id]?.r}
+                {@const r = speedOf(inst.id)}
+                <b>{r.downloadMbps.toFixed(1)}</b> Mbps<span class="dim"> · {r.latencyMs}ms</span>
+              {:else if speeds[inst.id]?.err}<span class="err" title={speeds[inst.id].err}>失败</span>
+              {:else}<button class="btn btn-xs" on:click={() => testOne(inst.id)} disabled={testingAll}>测速</button>{/if}
+            </span>
           </div>
         {/each}
       </div>
@@ -177,6 +321,23 @@
   .led { width: 9px; height: 9px; border-radius: 50%; background: var(--faint); flex: none; }
   .led[data-tone="running"] { background: var(--green); box-shadow: 0 0 0 3px var(--green-soft); }
   .pname { font-size: 12.5px; font-weight: 600; min-width: 90px; }
+  .ptools { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 10px; }
+  .tool { display: flex; align-items: center; gap: 6px; font-size: 11.5px; color: var(--muted); }
+  .tool select { background: var(--input); border: 1px solid var(--border); border-radius: 8px; color: var(--text); font-size: 12px; padding: 5px 7px; max-width: 240px; }
+  .ptools .grow { flex: 1; }
+  .warn { font-size: 11.5px; color: var(--amber); background: var(--amber-soft); border-radius: 8px; padding: 6px 9px; margin-bottom: 10px; }
+  .warn-tag { color: var(--amber); border-color: var(--amber); }
+  .speed { font-size: 12px; min-width: 96px; text-align: right; }
+
+  .nics { display: flex; flex-direction: column; gap: 7px; }
+  .nic { display: flex; align-items: baseline; gap: 10px; font-size: 12.5px; }
+  .nic.down { opacity: 0.55; }
+  .nname { font-weight: 600; min-width: 150px; display: flex; align-items: center; gap: 5px; }
+  .naddrs { display: flex; flex-wrap: wrap; gap: 6px; min-width: 0; }
+  .ipchip { background: var(--input); border: 1px solid var(--border); border-radius: 7px; padding: 2px 8px; font-size: 11.5px; color: var(--text); cursor: pointer; }
+  .ipchip:hover { border-color: var(--accent); color: var(--accent); }
+  .tag { font-size: 9.5px; color: var(--faint); border: 1px solid var(--border-strong); border-radius: 5px; padding: 0 4px; }
+
   .url { flex: 1 1 220px; text-align: left; background: var(--input); border: 1px solid var(--border); border-radius: 8px; padding: 8px 11px; color: var(--text); font-size: 12.5px; cursor: pointer; user-select: all; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .url:hover { border-color: var(--accent); }
 
