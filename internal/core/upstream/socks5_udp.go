@@ -25,6 +25,13 @@ func (s *SOCKS5) ListenPacket(ctx context.Context, network, address string) (net
 	default:
 		return nil, fmt.Errorf("socks5: unsupported packet network %q", network)
 	}
+	// Inside a proxy chain the UDP relay (a raw net.DialUDP to the relay IP) would
+	// bypass every earlier hop and leak the real egress, so UDP is not offered on
+	// a chained SOCKS5 hop. The Chain upstream itself omits PacketDialer; this
+	// guards the case where a chained hop is used directly.
+	if s.base != nil {
+		return nil, errors.New("socks5: UDP ASSOCIATE 不可经代理链转发")
+	}
 
 	d := net.Dialer{Timeout: s.dialTimeout, LocalAddr: localTCPAddr(s.localIP)}
 	tcp, err := d.DialContext(ctx, "tcp", s.addr)

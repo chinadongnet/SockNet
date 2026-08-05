@@ -156,6 +156,15 @@
     </label>
   </section>
 
+  <section class="about">
+    <div class="ahead"><h3>测速与出口 IP</h3></div>
+    <p class="hint" style="margin-top:0">测速与「出口 IP」通过所选线路访问下列目标。默认目标已内置国内可达的延迟/取 IP 端点，下载测速默认用 Cloudflare（出口在海外时可用）。<b>若线路出口在国内</b>、默认目标访问不了，可在此指定国内可达的地址（留空即用内置默认，多目标按序回退）。</p>
+    <label class="field"><span class="lbl">下载测速地址（大文件，探测只取前 ~20MB）</span>
+      <input class="mono" bind:value={config.speedTestURL} placeholder="留空 = 默认（Cloudflare）；国内出口可填域内大文件直链" spellcheck="false" autocomplete="off" /></label>
+    <label class="field"><span class="lbl">出口 IP 查询地址（返回纯文本 IP）</span>
+      <input class="mono" bind:value={config.ipCheckURL} placeholder="留空 = 默认（chinadong.net / 4.ipw.cn / ipify）" spellcheck="false" autocomplete="off" /></label>
+  </section>
+
   <div class="foot">
     {#if platform.vaultSupported}
       <label class="cline enc" title="开启后，账户与线路的密码/私钥写入 Windows 凭据管理器，config.json 仅保留占位符">

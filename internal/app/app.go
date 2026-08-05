@@ -272,7 +272,7 @@ func (a *App) GetInstances() []engine.InstanceStatus {
 // they can be tested (the secret lives in the account / referenced line, not in
 // the config the UI passes here).
 func (a *App) TestUpstream(u config.UpstreamConfig) TestResult {
-	needsResolve := u.CredentialID != "" || (u.Type == config.UpstreamGroup && len(u.Members) == 0)
+	needsResolve := u.CredentialID != "" || (config.IsComposite(u.Type) && len(u.Members) == 0)
 	if needsResolve {
 		cfg, err := a.store.Load()
 		if err != nil {
@@ -495,7 +495,145 @@ func (a *App) GetPublicIP(id string) IPResult {
 	if err != nil {
 		return IPResult{Error: err.Error()}
 	}
-	endpoints := []string{publicIPEndpoint, "https://api.ipify.org"}
+	_, ipURLs := a.probeEndpoints()
+	r := measureIP(client, ipURLs)
+	a.logIP(a.lineLabel(id), r)
+	return r
+}
+
+// RunSpeedTest measures latency + download throughput for one instance's proxy.
+func (a *App) RunSpeedTest(id string) SpeedResult {
+	client, err := a.proxyClient(id, 45*time.Second)
+	if err != nil {
+		return SpeedResult{Error: err.Error()}
+	}
+	dlURLs, _ := a.probeEndpoints()
+	r := measureSpeed(client, dlURLs)
+	a.logSpeed(a.lineLabel(id), r)
+	return r
+}
+
+// GetHopPublicIP fetches the exit IP measured through a chain line — the
+// cumulative path up to hop `hop` (hop >= 0) or the whole chain (hop == -1). It
+// builds a throwaway upstream, so it works whether or not the line is running.
+func (a *App) GetHopPublicIP(id string, hop int) IPResult {
+	up, cleanup, err := a.buildHopUpstream(id, hop, 12*time.Second)
+	if err != nil {
+		r := IPResult{Error: err.Error()}
+		a.logIP(a.hopLabel(id, hop), r)
+		return r
+	}
+	defer cleanup()
+	_, ipURLs := a.probeEndpoints()
+	r := measureIP(upstreamClient(up, 12*time.Second), ipURLs)
+	a.logIP(a.hopLabel(id, hop), r)
+	return r
+}
+
+// RunHopSpeedTest measures latency + download throughput through a chain line —
+// the cumulative path up to hop `hop` (hop >= 0) or the whole chain (hop == -1),
+// via a throwaway upstream.
+func (a *App) RunHopSpeedTest(id string, hop int) SpeedResult {
+	up, cleanup, err := a.buildHopUpstream(id, hop, 45*time.Second)
+	if err != nil {
+		r := SpeedResult{Error: err.Error()}
+		a.logSpeed(a.hopLabel(id, hop), r)
+		return r
+	}
+	defer cleanup()
+	dlURLs, _ := a.probeEndpoints()
+	r := measureSpeed(upstreamClient(up, 45*time.Second), dlURLs)
+	a.logSpeed(a.hopLabel(id, hop), r)
+	return r
+}
+
+// buildHopUpstream resolves the chain line id and builds a throwaway upstream to
+// probe it. hop == -1 builds the whole chain; hop >= 0 builds the *cumulative*
+// prefix through hops 0..hop, i.e. the real path up to and including that node.
+// (A later hop is usually reachable only through the earlier ones — the landing
+// server may live on the jump host — so probing a hop in isolation from the local
+// machine would wrongly fail. Measuring the prefix always works when the chain
+// does, and comparing consecutive nodes reveals which hop adds the latency.)
+// The returned cleanup closes any session the upstream opened.
+func (a *App) buildHopUpstream(id string, hop int, connectTimeout time.Duration) (core.Upstream, func(), error) {
+	inst, err := a.instanceByID(id)
+	if err != nil {
+		return nil, nil, err
+	}
+	if inst.Upstream.Type != config.UpstreamChain {
+		return nil, nil, fmt.Errorf("line %q is not a chain", id)
+	}
+	target := inst.Upstream // whole chain (hop < 0)
+	if hop >= 0 {
+		if hop >= len(inst.Upstream.Members) {
+			return nil, nil, fmt.Errorf("hop %d out of range (chain has %d hops)", hop, len(inst.Upstream.Members))
+		}
+		// Cumulative prefix: a chain of hops 0..hop (carries the chain's egress NIC).
+		target.Members = inst.Upstream.Members[:hop+1]
+		target.MemberIDs = nil // Members drives BuildUpstream; avoid a stale ID list
+	}
+	up, err := engine.BuildUpstream(target)
+	if err != nil {
+		return nil, nil, err
+	}
+	cleanup := func() {}
+	if conn, ok := up.(core.Connector); ok {
+		ctx, cancel := context.WithTimeout(context.Background(), connectTimeout)
+		defer cancel()
+		if err := conn.Connect(ctx); err != nil {
+			return nil, nil, err
+		}
+		cleanup = func() { _ = conn.Close() }
+	}
+	return up, cleanup, nil
+}
+
+// upstreamClient builds an HTTP client that dials directly through an upstream
+// (no local listener needed), used to measure a hop / chain not tied to a port.
+func upstreamClient(up core.Upstream, timeout time.Duration) *http.Client {
+	return &http.Client{
+		Transport: &http.Transport{DialContext: up.DialContext},
+		Timeout:   timeout,
+	}
+}
+
+// Built-in probe targets, tried in order. Domestic-reachable endpoints come
+// first so the probe still works when the proxy exits inside mainland China;
+// international ones remain as fallbacks for exits abroad. A user can prepend a
+// custom target via Config.SpeedTestURL / Config.IPCheckURL.
+var (
+	defaultLatencyTargets = []string{
+		"https://www.baidu.com/favicon.ico",    // domestic, tiny
+		"https://www.gstatic.com/generate_204", // international 204
+	}
+	defaultDownloadTargets = []string{
+		"https://speed.cloudflare.com/__down?bytes=20000000", // works from exits abroad; domestic exits should set Config.SpeedTestURL
+	}
+	defaultIPTargets = []string{
+		publicIPEndpoint,        // chinadong.net, domestic
+		"https://4.ipw.cn",      // domestic, returns plain IP
+		"https://api.ipify.org", // international fallback
+	}
+)
+
+// probeEndpoints returns the download-speed and IP-check target lists, with any
+// user-configured URL tried first, then the built-in defaults.
+func (a *App) probeEndpoints() (dlURLs, ipURLs []string) {
+	cfg, _ := a.store.Load()
+	if cfg.SpeedTestURL != "" {
+		dlURLs = append(dlURLs, cfg.SpeedTestURL)
+	}
+	dlURLs = append(dlURLs, defaultDownloadTargets...)
+	if cfg.IPCheckURL != "" {
+		ipURLs = append(ipURLs, cfg.IPCheckURL)
+	}
+	ipURLs = append(ipURLs, defaultIPTargets...)
+	return dlURLs, ipURLs
+}
+
+// measureIP queries the IP endpoints through client, in order, until one returns
+// a plain-text IP.
+func measureIP(client *http.Client, endpoints []string) IPResult {
 	var lastErr error
 	for _, ep := range endpoints {
 		req, _ := http.NewRequest(http.MethodGet, ep, nil)
@@ -513,52 +651,114 @@ func (a *App) GetPublicIP(id string) IPResult {
 		}
 		lastErr = fmt.Errorf("%s returned %d", ep, resp.StatusCode)
 	}
-	msg := "could not determine public IP"
+	msg := "所有出口 IP 查询端点均不可达"
 	if lastErr != nil {
 		msg = lastErr.Error()
 	}
 	return IPResult{Error: msg}
 }
 
-// RunSpeedTest measures latency + download throughput for one instance's proxy.
-func (a *App) RunSpeedTest(id string) SpeedResult {
-	client, err := a.proxyClient(id, 45*time.Second)
-	if err != nil {
-		return SpeedResult{Error: err.Error()}
-	}
+// measureSpeed measures latency + download throughput through client. It tries
+// each download target in order until one delivers data; a Range request caps
+// the download at ~20MB so any large file (even one that ignores the range and
+// streams the whole thing) works as a target.
+func measureSpeed(client *http.Client, dlURLs []string) SpeedResult {
+	latencyMs := measureLatency(client)
 
-	var latencyMs int64
-	start := time.Now()
-	if resp, err := client.Get("https://www.gstatic.com/generate_204"); err == nil {
-		io.Copy(io.Discard, resp.Body)
+	const capBytes = 20_000_000
+	var lastErr error
+	for _, u := range dlURLs {
+		req, _ := http.NewRequest(http.MethodGet, u, nil)
+		req.Header.Set("Range", fmt.Sprintf("bytes=0-%d", capBytes-1))
+		req.Header.Set("User-Agent", "curl/8")
+		resp, err := client.Do(req)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		// 200 (range ignored) or 206 (range honored) both carry a body to time.
+		if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusPartialContent {
+			lastErr = fmt.Errorf("%s HTTP %d", u, resp.StatusCode)
+			resp.Body.Close()
+			continue
+		}
+		start := time.Now()
+		n, _ := io.CopyN(io.Discard, resp.Body, capBytes) // stops at cap or EOF; timeout caps slow links
+		elapsed := time.Since(start).Seconds()
 		resp.Body.Close()
-		if resp.StatusCode < 300 {
-			latencyMs = time.Since(start).Milliseconds()
+		if n <= 0 {
+			lastErr = fmt.Errorf("%s 无数据", u)
+			continue
+		}
+		mbps := 0.0
+		if elapsed > 0 {
+			mbps = float64(n) * 8 / elapsed / 1_000_000
+		}
+		return SpeedResult{DownloadMbps: mbps, LatencyMs: latencyMs, Bytes: n}
+	}
+	msg := "所有测速目标均不可达"
+	if lastErr != nil {
+		msg = lastErr.Error()
+	}
+	return SpeedResult{LatencyMs: latencyMs, Error: msg}
+}
+
+// measureLatency returns the time to the first responding latency target (ms),
+// or 0 if none respond.
+func measureLatency(client *http.Client) int64 {
+	for _, u := range defaultLatencyTargets {
+		start := time.Now()
+		resp, err := client.Get(u)
+		if err != nil {
+			continue
+		}
+		io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		resp.Body.Close()
+		if resp.StatusCode < 400 {
+			return time.Since(start).Milliseconds()
 		}
 	}
+	return 0
+}
 
-	const wantBytes = 20_000_000
-	dlStart := time.Now()
-	resp, err := client.Get(fmt.Sprintf("https://speed.cloudflare.com/__down?bytes=%d", wantBytes))
-	if err != nil {
-		return SpeedResult{LatencyMs: latencyMs, Error: err.Error()}
+// lineLabel / hopLabel name a probe target for the log panel. It reads the saved
+// config so a not-running line still gets its name.
+func (a *App) lineLabel(id string) string {
+	if cfg, err := a.store.Load(); err == nil {
+		for _, inst := range cfg.Instances {
+			if inst.ID == id && inst.Name != "" {
+				return inst.Name
+			}
+		}
 	}
-	defer resp.Body.Close()
-	// A 403/429/5xx still "succeeds" as a GET; timing the error page would
-	// report a tiny but plausible-looking Mbps instead of a failure.
-	if resp.StatusCode != http.StatusOK {
-		return SpeedResult{LatencyMs: latencyMs, Error: fmt.Sprintf("speed.cloudflare.com returned HTTP %d", resp.StatusCode)}
+	return id
+}
+
+func (a *App) hopLabel(id string, hop int) string {
+	name := a.lineLabel(id)
+	if hop < 0 {
+		return name + " 整链"
 	}
-	n, err := io.Copy(io.Discard, resp.Body)
-	elapsed := time.Since(dlStart).Seconds()
-	if err != nil && n == 0 {
-		return SpeedResult{LatencyMs: latencyMs, Error: err.Error()}
+	return fmt.Sprintf("%s 第%d跳(累计)", name, hop+1)
+}
+
+// logSpeed / logIP record a probe outcome in the shared log ring so these
+// out-of-band probes (which do not pass through a running proxy's listener) are
+// still visible in the log panel.
+func (a *App) logSpeed(what string, r SpeedResult) {
+	if r.Error != "" {
+		a.log.Warn(fmt.Sprintf("[测速] %s 失败：%s", what, r.Error))
+		return
 	}
-	mbps := 0.0
-	if elapsed > 0 {
-		mbps = float64(n) * 8 / elapsed / 1_000_000
+	a.log.Info(fmt.Sprintf("[测速] %s：%.1f Mbps · %d ms", what, r.DownloadMbps, r.LatencyMs))
+}
+
+func (a *App) logIP(what string, r IPResult) {
+	if r.Error != "" {
+		a.log.Warn(fmt.Sprintf("[出口IP] %s 获取失败：%s", what, r.Error))
+		return
 	}
-	return SpeedResult{DownloadMbps: mbps, LatencyMs: latencyMs, Bytes: n}
+	a.log.Info(fmt.Sprintf("[出口IP] %s：%s", what, r.IP))
 }
 
 // instanceByID loads the saved config and returns the instance with the given

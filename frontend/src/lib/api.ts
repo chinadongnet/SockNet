@@ -53,6 +53,15 @@ export function getPublicIP(id: string): Promise<IPResult> {
 export function runSpeedTest(id: string): Promise<SpeedResult> {
   return App.RunSpeedTest(id) as Promise<SpeedResult>;
 }
+// Chain hop probes: hop >= 0 measures the k-th hop dialed directly from the local
+// machine; hop === -1 measures the whole chain. Both build a throwaway upstream,
+// so the line need not be running.
+export function runHopSpeedTest(id: string, hop: number): Promise<SpeedResult> {
+  return (App as any).RunHopSpeedTest(id, hop) as Promise<SpeedResult>;
+}
+export function getHopPublicIP(id: string, hop: number): Promise<IPResult> {
+  return (App as any).GetHopPublicIP(id, hop) as Promise<IPResult>;
+}
 // Version + update check. GetUpdateStatus is cached (no network); CheckUpdate
 // hits the GitHub API and also emits "update:result".
 export function getVersion(): Promise<string> {

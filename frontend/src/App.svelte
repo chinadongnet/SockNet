@@ -150,7 +150,7 @@
             <span class="led" data-tone={tone(inst.id)}></span>
             <span class="itxt">
               <span class="iname">{inst.name || "未命名"}</span>
-              <span class="imeta mono">:{inst.listen.port}{inst.upstream.type === "group" ? " · 组" : ""}{inst.upstream.credentialId ? " · 账户" : ""}{inst.tun.enabled ? " · NIC" : ""}</span>
+              <span class="imeta mono">:{inst.listen.port}{inst.upstream.type === "group" ? " · 组" : inst.upstream.type === "chain" ? " · 链" : ""}{inst.upstream.credentialId ? " · 账户" : ""}{inst.tun.enabled ? " · NIC" : ""}</span>
             </span>
             {#if !inst.enabled}<span class="off" title="不参与全部启动">⊘</span>{/if}
           </button>

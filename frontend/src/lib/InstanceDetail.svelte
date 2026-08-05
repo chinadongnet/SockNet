@@ -1,6 +1,6 @@
 <script lang="ts">
   import { createEventDispatcher, onMount, onDestroy } from "svelte";
-  import { testUpstream, getPublicIP, runSpeedTest, getTunRoutePlan, listNetInterfaces } from "./api";
+  import { testUpstream, getPublicIP, runSpeedTest, runHopSpeedTest, getHopPublicIP, getTunRoutePlan, listNetInterfaces } from "./api";
   import type { Instance, InstanceStatus, PlatformInfo, TestResult, IPResult, SpeedResult, Credential, NetInterface } from "./types";
   import { bytes, uptime } from "./format";
 
@@ -38,12 +38,13 @@
     try { const r: TestResult = await testUpstream(instance.upstream); if (r.ok) testMsg = `连接成功 · ${r.latencyMs} ms`; else testErr = r.error || "测试失败"; }
     catch (e) { testErr = String(e); } finally { testing = false; }
   }
-  function setType(t: "socks5" | "ssh" | "group" | "direct") {
+  function setType(t: "socks5" | "ssh" | "group" | "direct" | "chain") {
     instance.upstream.type = t;
     if (t === "ssh" && (instance.upstream.port === 1080 || !instance.upstream.port)) instance.upstream.port = 22;
     if (t === "socks5" && (instance.upstream.port === 22 || !instance.upstream.port)) instance.upstream.port = 1080;
-    if (t === "group" || t === "direct") {
-      // Groups aggregate other lines; direct egress has no server — neither
+    const composite = t === "group" || t === "chain";
+    if (composite || t === "direct") {
+      // Composites aggregate other lines; direct egress has no server — none
       // uses this line's own auth, so clear it (no obsolete secrets persisted).
       instance.upstream.username = "";
       instance.upstream.password = "";
@@ -56,8 +57,11 @@
     if (t === "group") {
       if (!instance.upstream.strategy) instance.upstream.strategy = "failover";
       if (!instance.upstream.memberIds) instance.upstream.memberIds = [];
+    } else if (t === "chain") {
+      instance.upstream.strategy = ""; // chains don't use a strategy
+      if (!instance.upstream.memberIds) instance.upstream.memberIds = [];
     } else {
-      // Leaving group mode: drop group-only fields.
+      // Leaving composite mode: drop composite-only fields.
       instance.upstream.strategy = "";
       instance.upstream.memberIds = [];
     }
@@ -83,6 +87,85 @@
   $: staleMemberIds = (instance.upstream.memberIds ?? []).filter(
     (id) => !memberCandidates.some((c) => c.id === id)
   );
+
+  // --- Chain hops (ordered; memberIds order = jump order) ---
+  $: hopIds = instance.upstream.memberIds ?? [];
+  // Any non-chain line may be a hop; the backend enforces "direct only as the
+  // first hop" and cycle detection on save/test.
+  $: hopCandidates = siblings.filter((s) => s.id !== instance.id && s.upstream.type !== "chain");
+  $: addableHops = hopCandidates.filter((c) => !hopIds.includes(c.id));
+  function hopSibling(id: string) { return siblings.find((s) => s.id === id); }
+  function hopTypeLabel(t: string) {
+    return t === "ssh" ? "SSH" : t === "direct" ? "直连" : t === "group" ? "线路组" : "SOCKS5";
+  }
+  function hopMeta(id: string): string {
+    const s = hopSibling(id);
+    if (!s) return "已失效";
+    const u = s.upstream;
+    const where = u.type === "direct" ? (u.localIP || "本机") : u.type === "group" ? `${u.memberIds?.length ?? 0} 成员` : (u.host || "未配置");
+    return `${hopTypeLabel(u.type)} · ${where}`;
+  }
+  function addHop(id: string) {
+    if (!id) return;
+    const cur = instance.upstream.memberIds ?? [];
+    if (cur.includes(id)) return;
+    instance.upstream.memberIds = [...cur, id];
+    instance = instance;
+  }
+  function removeHop(i: number) {
+    const cur = [...(instance.upstream.memberIds ?? [])];
+    cur.splice(i, 1);
+    instance.upstream.memberIds = cur;
+    instance = instance;
+  }
+  function moveHop(i: number, dir: -1 | 1) {
+    const cur = [...(instance.upstream.memberIds ?? [])];
+    const j = i + dir;
+    if (j < 0 || j >= cur.length) return;
+    [cur[i], cur[j]] = [cur[j], cur[i]];
+    instance.upstream.memberIds = cur;
+    instance = instance;
+  }
+
+  // Per-hop / whole-chain speed test (hop index >= 0, or -1 for the whole chain).
+  // Each probe measures the cumulative path up to that hop and also fetches its
+  // exit IP, so the row shows Mbps · latency (Δ vs the previous hop) · exit IP.
+  let hopSpeed: Record<number, SpeedResult> = {};
+  let hopSpeedErr: Record<number, string> = {};
+  let hopTesting: Record<number, boolean> = {};
+  let hopIP: Record<number, string> = {};
+  async function onHopSpeed(hop: number) {
+    hopTesting = { ...hopTesting, [hop]: true };
+    hopSpeedErr = { ...hopSpeedErr, [hop]: "" };
+    try {
+      const r: SpeedResult = await runHopSpeedTest(instance.id, hop);
+      if (r.error && !r.downloadMbps) hopSpeedErr = { ...hopSpeedErr, [hop]: r.error };
+      else hopSpeed = { ...hopSpeed, [hop]: r };
+      // Best-effort exit IP for this cumulative point; failure just omits the IP.
+      try {
+        const ipr: IPResult = await getHopPublicIP(instance.id, hop);
+        if (ipr.ip) hopIP = { ...hopIP, [hop]: ipr.ip };
+      } catch (_) {}
+    } catch (e) {
+      hopSpeedErr = { ...hopSpeedErr, [hop]: String(e) };
+    } finally {
+      hopTesting = { ...hopTesting, [hop]: false };
+    }
+  }
+  // Latency increment of hop i over hop i-1 (both must be measured).
+  function hopDelta(i: number): string {
+    if (i <= 0 || !hopSpeed[i] || !hopSpeed[i - 1]) return "";
+    const d = hopSpeed[i].latencyMs - hopSpeed[i - 1].latencyMs;
+    return ` (Δ${d >= 0 ? "+" : ""}${d}ms)`;
+  }
+  let chainIP = "", chainIPErr = "", loadingChainIP = false;
+  async function onChainIP() {
+    loadingChainIP = true; chainIPErr = ""; chainIP = "";
+    try {
+      const r: IPResult = await getHopPublicIP(instance.id, -1);
+      if (r.ip) chainIP = r.ip; else chainIPErr = r.error || "获取失败";
+    } catch (e) { chainIPErr = String(e); } finally { loadingChainIP = false; }
+  }
   function setAuthMode(m: "password" | "key") {
     sshAuthMode = m;
     if (m === "password") { instance.upstream.privateKey = ""; instance.upstream.passphrase = ""; }
@@ -135,6 +218,8 @@
   ];
   $: canTest = isDirect
     ? true
+    : isChain
+    ? (instance.upstream.memberIds?.length ?? 0) >= 2
     : isGroup
     ? (instance.upstream.memberIds?.length ?? 0) > 0
     : usingCred
@@ -144,6 +229,7 @@
   $: isSSH = instance.upstream.type === "ssh";
   $: isGroup = instance.upstream.type === "group";
   $: isDirect = instance.upstream.type === "direct";
+  $: isChain = instance.upstream.type === "chain";
 </script>
 
 <div class="detail">
@@ -192,9 +278,10 @@
       <div class="sechead">
         <span class="tag">上游</span>
         <div class="seg sm">
-          <button class:active={!isSSH && !isGroup && !isDirect} on:click={() => setType("socks5")} disabled={running}>SOCKS5</button>
+          <button class:active={!isSSH && !isGroup && !isDirect && !isChain} on:click={() => setType("socks5")} disabled={running}>SOCKS5</button>
           <button class:active={isSSH} on:click={() => setType("ssh")} disabled={running}>SSH 隧道</button>
           <button class:active={isGroup} on:click={() => setType("group")} disabled={running}>线路组</button>
+          <button class:active={isChain} on:click={() => setType("chain")} disabled={running} title="链式代理：把多条线路串联成多级跳板，流量依次经每一跳出去">链式</button>
           <button class:active={isDirect} on:click={() => setType("direct")} disabled={running} title="不经过远程服务器，把本机某块网卡的网络出口发布为代理">直连</button>
         </div>
       </div>
@@ -230,6 +317,66 @@
               {/each}
             </div>
           {/if}
+        </div>
+      {:else if isChain}
+        <div class="note cred-note">链式代理：把多条已配置线路串联成多级跳板。流量依次经<b>第 1 跳 → 第 2 跳 → …</b>出去，最后一跳落地。顺序即跳序（可上下调整）。跳板复用被引用线路的服务器与凭据；直连线路只能作为第 1 跳（用于指定出口网卡）。UDP 不经链路（全局模式下仅 DNS 以 DNS-over-TCP 通过）。</div>
+        {#if hopIds.length > 0}
+          <div class="note">路径：本机 → {hopIds.map((id) => (hopSibling(id)?.name || id)).join(" → ")} → 目标</div>
+        {/if}
+        <label class="field"><span class="lbl">整链出口网卡（第 1 跳从哪块网卡出去，默认按第一跳线路自身设置 / 系统路由表）</span>
+          <select class="credsel" value={instance.upstream.localIP ?? ""} on:change={(e) => setLocalIP(e.currentTarget.value)} disabled={running}>
+            <option value="">自动（按第一跳 / 系统路由表）</option>
+            {#each ifaces as f (f.ip)}<option value={f.ip}>{f.ip} — {f.name}</option>{/each}
+            {#if instance.upstream.localIP && !ifaces.some((f) => f.ip === instance.upstream.localIP)}
+              <option value={instance.upstream.localIP}>{instance.upstream.localIP}（已保存，当前不在网卡列表）</option>
+            {/if}
+          </select>
+        </label>
+        <div class="field"><span class="lbl">跳板线路（按顺序，第一行是第 1 跳）</span>
+          {#if hopIds.length === 0 && hopCandidates.length === 0}
+            <div class="note warn-note">还没有可作跳板的线路 —— 先创建 SSH / SOCKS5 线路，再回来把它们串成链。</div>
+          {:else}
+            <div class="members">
+              {#each hopIds as id, i (id)}
+                <div class="member hop" class:stale={!hopSibling(id)}>
+                  <span class="hopnum mono">{i + 1}</span>
+                  <span class="mname">{hopSibling(id)?.name || id}</span>
+                  <span class="mmeta mono">{hopMeta(id)}</span>
+                  <span class="grow"></span>
+                  {#if isChain}
+                    <button class="btn btn-xs" title="上移" on:click={() => moveHop(i, -1)} disabled={running || i === 0}>↑</button>
+                    <button class="btn btn-xs" title="下移" on:click={() => moveHop(i, 1)} disabled={running || i === hopIds.length - 1}>↓</button>
+                    <button class="btn btn-xs" title="测到这一跳的累计速度（经过前面各跳的真实路径）" on:click={() => onHopSpeed(i)} disabled={hopTesting[i]}>{hopTesting[i] ? "…" : "测速"}</button>
+                    <button class="btn btn-xs iconbtn" title="移除此跳" on:click={() => removeHop(i)} disabled={running}>✕</button>
+                  {/if}
+                  {#if hopSpeed[i]}<span class="ok mono">{hopSpeed[i].downloadMbps.toFixed(1)}Mbps·{hopSpeed[i].latencyMs}ms{hopDelta(i)}</span>{/if}
+                  {#if hopIP[i]}<span class="dim mono" title="该跳累计出口 IP">{hopIP[i]}</span>{/if}
+                  {#if hopSpeedErr[i]}<span class="err" title={hopSpeedErr[i]}>失败 ⓘ</span>{/if}
+                </div>
+              {/each}
+            </div>
+            {#if addableHops.length > 0}
+              <div class="cline sub">
+                <span class="lbl">添加跳板</span>
+                <select class="credsel" value="" on:change={(e) => { addHop(e.currentTarget.value); e.currentTarget.value = ""; }} disabled={running}>
+                  <option value="">选择一条线路加到链尾…</option>
+                  {#each addableHops as c (c.id)}<option value={c.id}>{c.name || c.id} — {hopTypeLabel(c.upstream.type)}</option>{/each}
+                </select>
+              </div>
+            {/if}
+            {#if hopIds.length < 2}<div class="note warn-note">链式代理至少需要两跳才有意义。</div>{/if}
+          {/if}
+        </div>
+        <div class="field"><span class="lbl">整链测速</span>
+          <div class="prow">
+            <button class="btn btn-sm" on:click={() => onHopSpeed(-1)} disabled={hopTesting[-1] || hopIds.length < 2}>{hopTesting[-1] ? "测速中…" : "整链测速"}</button>
+            {#if hopSpeed[-1]}<span class="ok"><b>{hopSpeed[-1].downloadMbps.toFixed(1)}</b> Mbps · {hopSpeed[-1].latencyMs}ms</span>{/if}
+            {#if hopSpeedErr[-1]}<span class="err">{hopSpeedErr[-1]}</span>{/if}
+            <button class="btn btn-sm" on:click={onChainIP} disabled={loadingChainIP || hopIds.length < 2}>{loadingChainIP ? "获取中…" : "出口 IP"}</button>
+            {#if chainIP}<span class="ok mono">{chainIP}</span>{/if}
+            {#if chainIPErr}<span class="err">{chainIPErr}</span>{/if}
+          </div>
+          <div class="note">每一跳的「测速」测的是<b>到该跳为止的累计速度</b>（经过前面各跳的真实路径），对比相邻两跳即可看出是哪一跳拖慢。测速使用<b>已保存</b>的链配置（改动后请先保存），无需线路处于运行状态；这些探测<b>不经过运行中的本地代理端口，因此不会出现在日志里</b>。</div>
         </div>
       {:else if isDirect}
         <div class="note cred-note">直连模式：不经过远程服务器，把本机的网络出口发布为 HTTP / SOCKS5 代理。多网卡（多宽带）机器可为每块网卡各建一条直连线路、各占一个端口，即可同时输出多个代理。</div>
@@ -289,7 +436,7 @@
       {/if}
       <div class="prow">
         <button class="btn btn-sm" on:click={onTest} disabled={testing || !canTest}>{testing ? "测试中…" : "测试上游"}</button>
-        {#if isGroup && !testMsg && !testErr}<span class="dim">测试使用已保存的成员配置，改动后请先保存</span>{/if}
+        {#if (isGroup || isChain) && !testMsg && !testErr}<span class="dim">测试使用已保存的成员配置，改动后请先保存</span>{/if}
         {#if testMsg}<span class="ok">✓ {testMsg}</span>{/if}
         {#if testErr}<span class="err">{testErr}</span>{/if}
       </div>
@@ -355,14 +502,14 @@
               <label class="field"><span class="lbl">私钥密码（若加密）</span><input type="password" bind:value={instance.upstream.passphrase} disabled={running} autocomplete="off" /></label>
             {/if}
             <label class="field"><span class="lbl">主机指纹 SHA256（防中间人，留空不校验）</span><input bind:value={instance.upstream.hostKey} disabled={running} placeholder="SHA256:…" autocomplete="off" /></label>
-          {:else if !isGroup && !isDirect && !usingCred}
+          {:else if !isGroup && !isDirect && !isChain && !usingCred}
             <div class="grid">
               <label class="field"><span class="lbl">SOCKS5 用户名（可选）</span><input bind:value={instance.upstream.username} disabled={running} autocomplete="off" /></label>
               <label class="field"><span class="lbl">SOCKS5 密码（可选）</span><input type="password" bind:value={instance.upstream.password} disabled={running} autocomplete="off" /></label>
             </div>
           {/if}
 
-          {#if !isGroup && !isDirect}
+          {#if !isGroup && !isDirect && !isChain}
             <label class="field"><span class="lbl">出口网卡（连接上游使用的本地网卡，多网卡机器可指定走哪块网）</span>
               <select class="credsel" value={instance.upstream.localIP ?? ""} on:change={(e) => setLocalIP(e.currentTarget.value)} disabled={running}>
                 <option value="">自动（按系统路由表）</option>

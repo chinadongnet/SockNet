@@ -36,7 +36,7 @@ func TestExampleConfigIsValid(t *testing.T) {
 	for _, inst := range cfg.Instances {
 		seen[inst.Upstream.Type] = true
 	}
-	for _, want := range []string{UpstreamSSH, UpstreamSOCKS5, UpstreamDirect, UpstreamGroup} {
+	for _, want := range []string{UpstreamSSH, UpstreamSOCKS5, UpstreamDirect, UpstreamGroup, UpstreamChain} {
 		if !seen[want] {
 			t.Errorf("example config has no %q line; the docs advertise it", want)
 		}

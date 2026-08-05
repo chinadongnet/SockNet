@@ -25,15 +25,33 @@ const checkTarget = "www.gstatic.com:80"
 type SOCKS5 struct {
 	name        string
 	addr        string
-	user, pass  string // kept for the UDP ASSOCIATE control handshake
-	localIP     net.IP // optional egress bind address (nil = OS default)
+	user, pass  string      // kept for the UDP ASSOCIATE control handshake
+	localIP     net.IP      // optional egress bind address (nil = OS default)
+	base        core.Dialer // when set, TCP to the SOCKS5 server is dialed through this (chain hop); localIP is then ignored
 	dialer      proxy.Dialer
 	ctxDialer   proxy.ContextDialer
 	dialTimeout time.Duration
 }
 
+// dialerAdapter lets a core.Dialer serve as an x/net proxy.Dialer (+ContextDialer)
+// so it can be the forward dialer of proxy.SOCKS5. proxy.SOCKS5 prefers the
+// ContextDialer path, so cancellation propagates.
+type dialerAdapter struct{ core.Dialer }
+
+func (d dialerAdapter) Dial(network, addr string) (net.Conn, error) {
+	return d.DialContext(context.Background(), network, addr)
+}
+
 // NewSOCKS5 builds a SOCKS5 upstream from an UpstreamConfig.
 func NewSOCKS5(cfg config.UpstreamConfig, dialTimeout time.Duration) (*SOCKS5, error) {
+	return NewSOCKS5Via(cfg, dialTimeout, nil)
+}
+
+// NewSOCKS5Via builds a SOCKS5 upstream whose TCP connection to the SOCKS5 server
+// is dialed through base (nil = dial directly from the local machine). A non-nil
+// base makes this a hop inside a proxy chain, and cfg.LocalIP is ignored (the
+// outbound NIC is decided by the chain head).
+func NewSOCKS5Via(cfg config.UpstreamConfig, dialTimeout time.Duration, base core.Dialer) (*SOCKS5, error) {
 	if dialTimeout <= 0 {
 		dialTimeout = 10 * time.Second
 	}
@@ -42,7 +60,13 @@ func NewSOCKS5(cfg config.UpstreamConfig, dialTimeout time.Duration) (*SOCKS5, e
 		auth = &proxy.Auth{User: cfg.Username, Password: cfg.Password}
 	}
 	localIP := net.ParseIP(cfg.LocalIP) // nil when unset/invalid; Validate rejects invalid earlier
-	fwd := &net.Dialer{Timeout: dialTimeout, LocalAddr: localTCPAddr(localIP)}
+	var fwd proxy.Dialer
+	if base != nil {
+		fwd = dialerAdapter{base}
+		localIP = nil
+	} else {
+		fwd = &net.Dialer{Timeout: dialTimeout, LocalAddr: localTCPAddr(localIP)}
+	}
 	d, err := proxy.SOCKS5("tcp", cfg.Addr(), auth, fwd)
 	if err != nil {
 		return nil, fmt.Errorf("build socks5 dialer: %w", err)
@@ -53,6 +77,7 @@ func NewSOCKS5(cfg config.UpstreamConfig, dialTimeout time.Duration) (*SOCKS5, e
 		user:        cfg.Username,
 		pass:        cfg.Password,
 		localIP:     localIP,
+		base:        base,
 		dialer:      d,
 		dialTimeout: dialTimeout,
 	}

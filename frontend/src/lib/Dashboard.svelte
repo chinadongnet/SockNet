@@ -18,7 +18,7 @@
     return s === "running" ? "running" : s === "error" ? "error" : (s === "starting" || s === "stopping") ? "busy" : "idle";
   }
   const badge: Record<string, string> = { running: "运行中", starting: "启动中", stopping: "停止中", error: "错误", stopped: "已停止" };
-  const upstreamLabel: Record<string, string> = { ssh: "SSH", socks5: "SOCKS5", group: "线路组", direct: "直连" };
+  const upstreamLabel: Record<string, string> = { ssh: "SSH", socks5: "SOCKS5", group: "线路组", direct: "直连", chain: "链式" };
 
   // Overview counts.
   $: total = config.instances.length;
@@ -116,6 +116,10 @@
     }
     if (inst.upstream.type === "direct") {
       return `直连 · ${inst.upstream.localIP || "本机网络"}`;
+    }
+    if (inst.upstream.type === "chain") {
+      const n = inst.upstream.memberIds?.length ?? 0;
+      return `链式 · ${n} 跳`;
     }
     return `${upstreamLabel[inst.upstream.type] ?? inst.upstream.type} · ${inst.upstream.host || "未配置"}`;
   }
@@ -288,7 +292,7 @@
       <div class="ipair"><span class="ik">凭据加密</span><span class="iv">{config.encryptCredentials ? "已开启（Windows 凭据管理器）" : "关闭（明文存储）"}{platform.vaultSupported ? "" : " · 本平台不支持"}</span></div>
       <div class="ipair"><span class="ik">默认认证账户</span><span class="iv">{config.credentials?.find((c) => c.id === config.defaultCredentialId)?.name || "未设置"}</span></div>
       <div class="ipair"><span class="ik">上游类型分布</span><span class="iv">
-        {#each ["ssh","socks5","group","direct"] as t}
+        {#each ["ssh","socks5","group","chain","direct"] as t}
           {@const n = config.instances.filter((i) => i.upstream.type === t).length}
           {#if n > 0}<span class="chip">{upstreamLabel[t]} {n}</span>{/if}
         {/each}

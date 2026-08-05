@@ -119,14 +119,25 @@ func (e *Engine) Snapshot() core.StatsSnapshot {
 
 // BuildUpstream constructs an Upstream from config without starting the engine.
 // Exposed so the UI can build a throwaway upstream for a "Test upstream" probe.
-// Group configs must have their Members resolved (config.ResolveUpstream) first.
+// Composite (group / chain) configs must have their Members resolved
+// (config.ResolveUpstream) first.
 func BuildUpstream(cfg config.UpstreamConfig) (core.Upstream, error) {
+	return buildUpstreamVia(cfg, nil)
+}
+
+// buildUpstreamVia constructs an Upstream whose outbound TCP is dialed through
+// base (nil = dial from the local machine). base is non-nil only for a hop
+// inside a chain, where it carries the transport of the previous hop.
+func buildUpstreamVia(cfg config.UpstreamConfig, base core.Dialer) (core.Upstream, error) {
 	switch cfg.Type {
 	case config.UpstreamSOCKS5:
-		return upstream.NewSOCKS5(cfg, 10*time.Second)
+		return upstream.NewSOCKS5Via(cfg, 10*time.Second, base)
 	case config.UpstreamSSH:
-		return upstream.NewSSH(cfg, 15*time.Second)
+		return upstream.NewSSHVia(cfg, 15*time.Second, base)
 	case config.UpstreamDirect:
+		if base != nil {
+			return nil, errors.New("direct egress cannot be a non-first chain hop")
+		}
 		return upstream.NewDirect(cfg.LocalIP, 10*time.Second), nil
 	case config.UpstreamGroup:
 		if len(cfg.Members) == 0 {
@@ -137,24 +148,49 @@ func BuildUpstream(cfg config.UpstreamConfig) (core.Upstream, error) {
 			if m.Type == config.UpstreamGroup {
 				return nil, errors.New("group members cannot be groups")
 			}
-			mu, err := BuildUpstream(m)
+			// A group used as a chain hop threads the same base into every member,
+			// so each member dials out through the previous hop.
+			mu, err := buildUpstreamVia(m, base)
 			if err != nil {
 				return nil, fmt.Errorf("group member %s: %w", m.ID, err)
 			}
 			members = append(members, mu)
 		}
 		return upstream.NewGroup(upstreamLabel(cfg), cfg.Strategy, members)
+	case config.UpstreamChain:
+		if len(cfg.Members) == 0 {
+			return nil, errors.New("chain upstream has no resolved hops (save the config first)")
+		}
+		hops := make([]core.Upstream, 0, len(cfg.Members))
+		var prev core.Dialer = base // hop 1 dials from base (nil = local machine)
+		for i, m := range cfg.Members {
+			// The chain-level egress NIC pins the first hop's outbound bind — that
+			// is the only hop dialed from the local machine (later hops leave from
+			// inside the tunnel). Applied only when this chain is itself dialed
+			// locally (base == nil) and an egress IP is set; empty keeps the first
+			// hop line's own NIC choice. Overriding a copy never mutates config.
+			if i == 0 && base == nil && cfg.LocalIP != "" {
+				m.LocalIP = cfg.LocalIP
+			}
+			h, err := buildUpstreamVia(m, prev)
+			if err != nil {
+				return nil, fmt.Errorf("chain hop %d (%s): %w", i+1, m.ID, err)
+			}
+			hops = append(hops, h)
+			prev = upstream.Hop(i+1, h) // next hop dials through this one (labelled)
+		}
+		return upstream.NewChain(upstreamLabel(cfg), hops)
 	default:
 		return nil, fmt.Errorf("unsupported upstream type %q", cfg.Type)
 	}
 }
 
-// upstreamLabel names a group for logs.
+// upstreamLabel names a composite upstream for logs.
 func upstreamLabel(cfg config.UpstreamConfig) string {
 	if cfg.ID != "" {
 		return cfg.ID
 	}
-	return "group"
+	return cfg.Type
 }
 
 // Start validates the instance, builds the upstream, binds the listener, and

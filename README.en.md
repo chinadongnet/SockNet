@@ -6,11 +6,11 @@ English | [中文](README.md)
 [![Release](https://img.shields.io/github/v/release/chinadongnet/SockNet?sort=semver)](https://github.com/chinadongnet/SockNet/releases/latest)
 
 A GUI **multi-line network protocol converter**. Each *line* = one upstream
-(SSH tunnel / SOCKS5 / direct / group) + its own local proxy port (**HTTP and
-SOCKS5 share the same port**, auto-detected from the first byte) + an optional,
-dedicated **virtual NIC** (global proxy). Start everything at once or toggle
-lines individually; once a line is up it shows its **public exit IP** and can be
-**speed-tested**.
+(SSH tunnel / SOCKS5 / direct / group / chain) + its own local proxy port
+(**HTTP and SOCKS5 share the same port**, auto-detected from the first byte) + an
+optional, dedicated **virtual NIC** (global proxy). Start everything at once or
+toggle lines individually; once a line is up it shows its **public exit IP** and
+can be **speed-tested**.
 
 > Go networking core + Wails v2 (Svelte + TypeScript) desktop frontend.
 > Windows-first, cross-platform architecture.
@@ -41,6 +41,25 @@ lines individually; once a line is up it shows its **public exit IP** and can be
   order with automatic switchover and cooldown), **race** (dial members
   concurrently per connection, fastest wins), and **round-robin** (load
   balancing). A group has its own proxy port / virtual NIC like any line.
+- **Proxy chain (multi-hop)** — **cascade** several configured lines into one
+  virtual line: traffic exits through **hop 1 → hop 2 → …**, landing at the last
+  hop (e.g. `direct-NIC A → SSH jump host → SOCKS5 exit`). Order is the jump
+  order and can be reordered; each hop reuses the referenced line's server and
+  credentials. It works by carrying each hop's handshake over the previous hop's
+  transport, transparent to the proxy layer. A chain is a **series** link: if any
+  hop is down the whole chain is unusable (the opposite of a group's tolerant,
+  parallel behaviour). A chain has an **egress-NIC** option applied to
+  its **first hop** (the only hop dialed from the local machine), so a multi-homed
+  host can choose which NIC the whole chain leaves from; empty keeps the first
+  hop line's own setting. A **direct line may only be the first hop**; chains and
+  groups may nest each other (reference cycles are detected on save). Each hop can be **speed-tested** (the **cumulative** speed
+  up to that hop, over the real path through the earlier hops — compare adjacent
+  hops to see which one is slow) and the whole chain can be **speed-tested end to
+  end** and show its exit IP — neither requires the line to be running. These are
+  independent probes that do not pass through the running local port, so they do
+  not appear in the logs.
+  **UDP does not traverse a chain** (in global mode only DNS passes, over
+  DNS-over-TCP; other UDP falls back to TCP).
 - **Auth accounts (reusable credentials)** — manage reusable login credentials
   (username + password / certificate) under "设置 · 认证账户" (Settings ·
   Accounts), with an optional **default account**. Pick one from a dropdown when
@@ -119,7 +138,7 @@ internal/
     mixed/         One-port protocol split: sniff first byte, 0x05 → SOCKS5, else HTTP
     httpproxy/     Local HTTP proxy (CONNECT tunnel + forward + auth)
     socksproxy/    Local SOCKS5 server (RFC 1928 CONNECT + RFC 1929 auth)
-    upstream/      SSH / SOCKS5 / Direct / Group (failover·race·round-robin) upstreams
+    upstream/      SSH / SOCKS5 / Direct / Group (failover·race·round-robin) / Chain (multi-hop) upstreams
     stats/         Atomic counters + active-connection registry (graceful stop)
     flowlog/       Detail statistics: bounded per-connection ring (opt-in, memory only)
     tunstack/      Virtual NIC: Wintun device + gVisor netstack + route config (Windows)
@@ -136,12 +155,15 @@ cmd/mocksocks5/    Test-only local SOCKS5 server
 
 **Outbound.** The key abstraction `core.Upstream` is just a named,
 health-checkable `Dialer`; all outbound dials from the HTTP proxy, the SOCKS5
-server and the virtual NIC go through it, so all four upstream kinds (SSH /
-SOCKS5 / direct / group) share a single path with global mode. The SSH tunnel
-dials via a `direct-tcpip` channel, fully transparent to the proxy layer;
+server and the virtual NIC go through it, so all five upstream kinds (SSH /
+SOCKS5 / direct / group / chain) share a single path with global mode. The SSH
+tunnel dials via a `direct-tcpip` channel, fully transparent to the proxy layer;
 session-based upstreams implement `Connector` so authentication is validated at
 start. A group itself implements `Upstream`, so callers cannot tell a group from
-a single line.
+a single line. A **chain** does the same by injecting the previous hop as the
+next hop's underlying dialer (SOCKS5's forward dialer / SSH's TCP transport):
+the cascade is wired at construction, so at runtime it just delegates to the last
+hop with no extra overhead.
 
 **Inbound.** A line binds exactly one port and wraps it in `mixed.Listener`,
 which sniffs each connection's first byte and splits: `0x05` (the SOCKS5 version
@@ -176,9 +198,11 @@ wails build -platform windows/arm64   # ARM64 (e.g. Snapdragon X / SQ devices)
 ## Usage
 
 1. Open `SockNet.exe` → "+ Add line" on the left.
-2. Pick the upstream type (SSH / SOCKS5 / group / direct) and fill in the server
-   address; for SSH set the account plus a password or "Certificate (private
-   key)". Click "Test upstream" to verify. **Direct** needs no server: it
+2. Pick the upstream type (SSH / SOCKS5 / group / chain / direct) and fill in the
+   server address; for SSH set the account plus a password or "Certificate
+   (private key)". Click "Test upstream" to verify. **Chain** needs no server:
+   pick already-configured lines as ordered hops (hop 1 → hop 2 → …), reorder
+   them, and speed-test each hop on its own. **Direct** needs no server: it
    publishes the local machine's own network egress (optionally pinned to one
    NIC) as a proxy — multi-homed hosts can create one direct line per NIC to
    expose several proxies at once.
@@ -223,9 +247,11 @@ Common fields:
 
 | Field | Meaning |
 |---|---|
-| `upstream.type` | `ssh` / `socks5` / `direct` / `group` |
+| `upstream.type` | `ssh` / `socks5` / `direct` / `group` / `chain` |
 | `upstream.localIP` | Local NIC address to bind when reaching the upstream; empty = automatic |
 | `upstream.memberIds` + `strategy` | Group members and strategy (`failover` / `race` / `roundrobin`) |
+| `upstream.memberIds` (`type=chain`) | The chain's **ordered** hop lines (array order = jump order); `strategy` unused |
+| `upstream.localIP` (`type=chain`) | Chain egress NIC: applied to the first hop's local bind; empty = keep the first hop's own setting |
 | `upstream.credentialId` | References an account in `credentials[]` |
 | `listen.host` | `127.0.0.1` (local only) / `0.0.0.0` (LAN) / a specific interface IP |
 | `listen.auth` | Local proxy auth; `null` = off. Shared by HTTP and SOCKS5 |
@@ -236,7 +262,7 @@ Common fields:
 config to a JSON file (with plaintext credentials — a full backup, keep it
 safe); "导入" (Import) reads a JSON file into the editor for review before you
 save. See [`examples/config.example.json`](examples/config.example.json) for the
-format — all four upstream kinds (SSH / SOCKS5 / direct / line-group), a
+format — all five upstream kinds (SSH / SOCKS5 / direct / line-group / chain), a
 LAN-bound listener with local auth, and a referenced auth account. A unit test
 keeps that file in sync with the current schema.
 
@@ -321,6 +347,7 @@ the config (including disabled ones), so lines that aren't running will report
 - [x] Direct lines: publish the local network (per NIC) as HTTP/SOCKS5 proxies
 - [x] Native Windows ARM64 release package
 - [x] Detail statistics: per-connection target / URL / byte log (opt-in, off by default)
+- [x] Proxy chain: cascade lines into multi-hop jumps (per-hop + whole-chain speed test; chains/groups nest)
 
 ## Changelog
 
