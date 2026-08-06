@@ -205,3 +205,82 @@ func TestStore_SaveStripsChainMembers(t *testing.T) {
 		t.Errorf("memberIds not persisted: %+v", got.Instances[2].Upstream.MemberIDs)
 	}
 }
+
+// mixedGroupCfg extends chainCfg with a direct line and a group that mixes the
+// direct line with the socks5 line — the shape that can smuggle a direct egress
+// into a chain hop.
+func mixedGroupCfg() Config {
+	c := chainCfg()
+	direct := DefaultInstance(3)
+	direct.ID = "u-direct"
+	direct.Listen.Port = 19102
+	direct.Upstream = UpstreamConfig{ID: "u-direct", Type: UpstreamDirect}
+	grp := DefaultInstance(4)
+	grp.ID = "g-mix"
+	grp.Listen.Port = 19103
+	grp.Upstream = UpstreamConfig{ID: "g-mix", Type: UpstreamGroup, MemberIDs: []string{"u-direct", c.Instances[0].ID}}
+	c.Instances = append(c.Instances, direct, grp)
+	return c
+}
+
+func TestValidate_Chain_GroupWithDirectMemberOnlyFirstHop(t *testing.T) {
+	// The mixed group as the first hop is fine (a selected direct member just
+	// binds the NIC for hop 2).
+	c := mixedGroupCfg()
+	c.Instances[2].Upstream.MemberIDs = []string{"g-mix", "u-ssh"}
+	if err := c.Validate(); err != nil {
+		t.Fatalf("mixed group as first hop should be valid, got %v", err)
+	}
+	// As a later hop it hides a direct egress the builder cannot wire; the
+	// type-level check sees only "group", so validation must look inside.
+	c = mixedGroupCfg()
+	c.Instances[2].Upstream.MemberIDs = []string{"u-ssh", "g-mix"}
+	if err := c.Validate(); err == nil {
+		t.Fatal("expected error for a direct-containing group as a non-first hop")
+	}
+}
+
+func TestResolveInstance_Chain_MixedGroupFirstHopBypassesNextServer(t *testing.T) {
+	// First hop g-mix{direct, socks5@127.0.0.1}, second hop ssh@server. If the
+	// group picks its direct member, hop 2 is dialed from the local machine, so
+	// BOTH the group's proxied host and hop 2's server need TUN bypasses.
+	c := mixedGroupCfg()
+	c.Instances[2].Upstream.MemberIDs = []string{"g-mix", "u-ssh"}
+	resolved, err := c.ResolveInstance(c.Instances[2])
+	if err != nil {
+		t.Fatalf("resolve: %v", err)
+	}
+	bypass := resolved.Upstream.BypassHosts()
+	want := map[string]bool{"127.0.0.1": false, "server": false}
+	for _, h := range bypass {
+		if _, ok := want[h]; !ok {
+			t.Errorf("unexpected bypass host %q", h)
+		}
+		want[h] = true
+	}
+	for h, seen := range want {
+		if !seen {
+			t.Errorf("bypass %v is missing %q", bypass, h)
+		}
+	}
+}
+
+func TestResolveInstance_Chain_ProxiedGroupFirstHopBypassesGroupOnly(t *testing.T) {
+	// A first-hop group with no direct member always tunnels, so hop 2 is
+	// reached inside the tunnel and its server must NOT be bypassed.
+	c := chainCfg()
+	grp := DefaultInstance(3)
+	grp.ID = "g-proxy"
+	grp.Listen.Port = 19103
+	grp.Upstream = UpstreamConfig{ID: "g-proxy", Type: UpstreamGroup, MemberIDs: []string{c.Instances[0].ID}}
+	c.Instances = append(c.Instances, grp)
+	c.Instances[2].Upstream.MemberIDs = []string{"g-proxy", "u-ssh"}
+	resolved, err := c.ResolveInstance(c.Instances[2])
+	if err != nil {
+		t.Fatalf("resolve: %v", err)
+	}
+	bypass := resolved.Upstream.BypassHosts()
+	if len(bypass) != 1 || bypass[0] != "127.0.0.1" {
+		t.Errorf("bypass = %v, want [127.0.0.1] (group members only)", bypass)
+	}
+}

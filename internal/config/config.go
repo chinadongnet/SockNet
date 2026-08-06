@@ -482,6 +482,12 @@ func (c Config) resolveUpstream(u UpstreamConfig, path []string) (UpstreamConfig
 		if err != nil {
 			return u, err
 		}
+		// memberTypeAllowed only sees the member's own type; a group at hop 2+
+		// could still smuggle in a direct line, which the builder rejects at
+		// startup. Catch it here, where the member is fully resolved.
+		if u.Type == UpstreamChain && i != 0 && egressMayBeDirect(m) {
+			return u, fmt.Errorf("第 %d 跳不能包含直连线路（直连只能出现在链的第一跳）", i+1)
+		}
 		if inst.Name != "" {
 			m.ID = inst.Name
 		}
@@ -523,9 +529,12 @@ func memberTypeAllowed(parentType, childType string, idx int) error {
 // default route to avoid a routing loop — i.e. the hosts the local machine dials
 // directly. Plain upstream: its own host. Group: every member's hosts (any could
 // be dialed locally). Chain: only the hosts reached from the local machine, which
-// is the first hop that actually connects to a server (a leading direct hop just
-// binds the NIC and contributes no host); later hops are reached inside the
-// tunnel and must not be bypassed.
+// is every hop that could be reached from the local machine: hop 1 always, and
+// each later hop whose predecessors could all pass through directly (a direct
+// line, or a group containing one, binds the local NIC instead of tunnelling, so
+// the next hop's server is then dialed locally too). The first hop that always
+// tunnels ends the walk; hops beyond it are reached inside the tunnel and must
+// not be bypassed.
 func (u UpstreamConfig) BypassHosts() []string {
 	switch u.Type {
 	case UpstreamGroup:
@@ -535,12 +544,14 @@ func (u UpstreamConfig) BypassHosts() []string {
 		}
 		return hosts
 	case UpstreamChain:
+		var hosts []string
 		for _, m := range u.Members {
-			if h := m.BypassHosts(); len(h) > 0 {
-				return h
+			hosts = append(hosts, m.BypassHosts()...)
+			if !egressMayBeDirect(m) {
+				break // this hop always tunnels; later hops are dialed inside it
 			}
 		}
-		return nil
+		return hosts
 	default:
 		if u.Host == "" { // direct egress: no server to bypass
 			return nil

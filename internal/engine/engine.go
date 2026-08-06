@@ -125,6 +125,17 @@ func BuildUpstream(cfg config.UpstreamConfig) (core.Upstream, error) {
 	return buildUpstreamVia(cfg, nil)
 }
 
+// ConnectTimeout scales a single-upstream connect/check budget by hop count for
+// a chain: Chain.Connect establishes each session hop serially under one
+// deadline, so N slow-but-healthy hops need N budgets, not one shared 20s that
+// cancels hop 2 because hop 1 spent most of it.
+func ConnectTimeout(up core.Upstream, per time.Duration) time.Duration {
+	if c, ok := up.(*upstream.Chain); ok {
+		return per * time.Duration(len(c.Hops()))
+	}
+	return per
+}
+
 // buildUpstreamVia constructs an Upstream whose outbound TCP is dialed through
 // base (nil = dial from the local machine). base is non-nil only for a hop
 // inside a chain, where it carries the transport of the previous hop.
@@ -147,6 +158,13 @@ func buildUpstreamVia(cfg config.UpstreamConfig, base core.Dialer) (core.Upstrea
 		for _, m := range cfg.Members {
 			if m.Type == config.UpstreamGroup {
 				return nil, errors.New("group members cannot be groups")
+			}
+			// A group-level egress NIC (set when this group is a chain's first hop,
+			// see the chain branch below) pins each locally-dialed member's
+			// outbound bind, overriding the member's own saved NIC. m is a copy,
+			// so the stored config is never mutated.
+			if base == nil && cfg.LocalIP != "" {
+				m.LocalIP = cfg.LocalIP
 			}
 			// A group used as a chain hop threads the same base into every member,
 			// so each member dials out through the previous hop.
@@ -222,7 +240,7 @@ func (e *Engine) Start(inst config.Instance) error {
 		if hv, ok := up.(interface{ VerifiesHostKey() bool }); ok && !hv.VerifiesHostKey() {
 			e.log.Warn("ssh host key is not verified (no fingerprint configured); connection is not protected against MITM")
 		}
-		cctx, ccancel := context.WithTimeout(context.Background(), 20*time.Second)
+		cctx, ccancel := context.WithTimeout(context.Background(), ConnectTimeout(up, 20*time.Second))
 		err := conn.Connect(cctx)
 		ccancel()
 		if err != nil {

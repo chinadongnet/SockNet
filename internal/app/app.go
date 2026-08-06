@@ -292,7 +292,8 @@ func (a *App) TestUpstream(u config.UpstreamConfig) TestResult {
 	if conn, ok := up.(core.Connector); ok {
 		defer conn.Close()
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	// Per-hop budget: a chain's Check lazily establishes each session hop.
+	ctx, cancel := context.WithTimeout(context.Background(), engine.ConnectTimeout(up, 15*time.Second))
 	defer cancel()
 	start := time.Now()
 	if err := up.Check(ctx); err != nil {
@@ -578,7 +579,8 @@ func (a *App) buildHopUpstream(id string, hop int, connectTimeout time.Duration)
 	}
 	cleanup := func() {}
 	if conn, ok := up.(core.Connector); ok {
-		ctx, cancel := context.WithTimeout(context.Background(), connectTimeout)
+		// connectTimeout is a per-hop budget; a prefix of N hops connects serially.
+		ctx, cancel := context.WithTimeout(context.Background(), engine.ConnectTimeout(up, connectTimeout))
 		defer cancel()
 		if err := conn.Connect(ctx); err != nil {
 			return nil, nil, err
@@ -636,7 +638,11 @@ func (a *App) probeEndpoints() (dlURLs, ipURLs []string) {
 func measureIP(client *http.Client, endpoints []string) IPResult {
 	var lastErr error
 	for _, ep := range endpoints {
-		req, _ := http.NewRequest(http.MethodGet, ep, nil)
+		req, err := http.NewRequest(http.MethodGet, ep, nil)
+		if err != nil { // user-configured endpoint may be malformed
+			lastErr = err
+			continue
+		}
 		req.Header.Set("User-Agent", "curl/8")
 		resp, err := client.Do(req)
 		if err != nil {
@@ -668,7 +674,11 @@ func measureSpeed(client *http.Client, dlURLs []string) SpeedResult {
 	const capBytes = 20_000_000
 	var lastErr error
 	for _, u := range dlURLs {
-		req, _ := http.NewRequest(http.MethodGet, u, nil)
+		req, err := http.NewRequest(http.MethodGet, u, nil)
+		if err != nil { // user-configured target may be malformed
+			lastErr = err
+			continue
+		}
 		req.Header.Set("Range", fmt.Sprintf("bytes=0-%d", capBytes-1))
 		req.Header.Set("User-Agent", "curl/8")
 		resp, err := client.Do(req)

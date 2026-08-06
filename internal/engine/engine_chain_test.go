@@ -166,3 +166,49 @@ func TestChainFirstHopDownFails(t *testing.T) {
 		t.Fatalf("status = %d, want 502 when the first hop is down", resp.StatusCode)
 	}
 }
+
+// TestChainEgressNICPropagatesIntoFirstHopGroup: when the first hop is a line
+// group, the chain-level egress IP must reach the group's locally-dialed
+// members (the group config itself has no dialer). Binding to 127.0.0.1 must
+// work end to end, and the override must not mutate the stored config.
+func TestChainEgressNICPropagatesIntoFirstHopGroup(t *testing.T) {
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, "via-group-nic")
+	}))
+	defer target.Close()
+
+	addr1, ln1 := startSOCKS5(t, nil)
+	addr2, _ := startSOCKS5(t, nil)
+	member := socksUpstream(addr1, "", "")
+	member.ID = "g-member"
+	hop2 := socksUpstream(addr2, "", "")
+	hop2.ID = "hop2"
+
+	chain := config.UpstreamConfig{
+		ID:      "chain",
+		Type:    config.UpstreamChain,
+		LocalIP: "127.0.0.1", // must reach g-member's outbound bind
+		Members: []config.UpstreamConfig{
+			{ID: "g1", Type: config.UpstreamGroup, Members: []config.UpstreamConfig{member}},
+			hop2,
+		},
+	}
+	_, proxyURL := startEngine(t, chain, nil)
+
+	client := proxyClient(t, proxyURL, nil)
+	resp, err := client.Get(target.URL)
+	if err != nil {
+		t.Fatalf("GET via chain with grouped first hop: %v", err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+	if string(body) != "via-group-nic" {
+		t.Fatalf("body = %q, want via-group-nic", body)
+	}
+	if ln1.accepts.Load() == 0 {
+		t.Error("group member saw no traffic; NIC override may have broken the chain")
+	}
+	if got := chain.Members[0].Members[0].LocalIP; got != "" {
+		t.Errorf("stored member config mutated: LocalIP = %q, want empty", got)
+	}
+}
