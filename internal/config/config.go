@@ -62,6 +62,16 @@ type Config struct {
 	// is generated once when encryption is first enabled and travels in the file
 	// (it is not itself a secret).
 	VaultNamespace string `json:"vaultNamespace,omitempty"`
+
+	// SpeedTestURL overrides the download endpoint the speed test fetches through
+	// the proxy. Empty = built-in defaults (tried in order). Users behind the GFW
+	// whose proxy exits domestically can point this at a large domestic file; the
+	// probe caps the download at ~20MB via a Range request, so any large file works.
+	SpeedTestURL string `json:"speedTestURL,omitempty"`
+	// IPCheckURL overrides the endpoint queried (through the proxy) to report the
+	// exit IP. Empty = built-in defaults (tried in order). It must return the IP
+	// as plain text.
+	IPCheckURL string `json:"ipCheckURL,omitempty"`
 }
 
 // Credential is a named, reusable auth account. It carries a username plus
@@ -145,7 +155,14 @@ const (
 	UpstreamSSH    = "ssh"
 	UpstreamDirect = "direct"
 	UpstreamGroup  = "group"
+	UpstreamChain  = "chain"
 )
+
+// IsComposite reports whether an upstream type aggregates other lines by ID
+// (via MemberIDs / Members): a group (parallel) or a chain (cascaded).
+func IsComposite(t string) bool {
+	return t == UpstreamGroup || t == UpstreamChain
+}
 
 // Group strategies: how a group upstream picks among its member lines.
 const (
@@ -184,10 +201,14 @@ type UpstreamConfig struct {
 	Passphrase string `json:"passphrase,omitempty"` // optional passphrase protecting the private key.
 	HostKey    string `json:"hostKey,omitempty"`    // optional SHA256 host fingerprint ("SHA256:..."); empty = accept any (logged).
 
-	// Group-specific (Type == "group"): a virtual upstream that dials through
-	// several other lines' upstreams for failover / racing / load balancing.
-	Strategy  string           `json:"strategy,omitempty"`  // "failover" | "race" | "roundrobin"; empty = failover.
-	MemberIDs []string         `json:"memberIds,omitempty"` // instance IDs whose upstreams are the group members.
+	// Composite-specific (Type == "group" or "chain"): a virtual upstream built
+	// from several other lines' upstreams.
+	//   - group: dials through one member (failover / racing / load balancing).
+	//   - chain: cascades through every member in order (hop 1 → hop 2 → …); the
+	//     Nth hop's transport is carried by the (N-1)th, so MemberIDs order is the
+	//     jump order. Strategy is unused for chains.
+	Strategy  string           `json:"strategy,omitempty"`  // group only: "failover" | "race" | "roundrobin"; empty = failover.
+	MemberIDs []string         `json:"memberIds,omitempty"` // instance IDs; group members (any order) or chain hops (ordered).
 	Members   []UpstreamConfig `json:"members,omitempty"`   // resolved member configs; filled at start time, stripped on save.
 }
 
@@ -279,14 +300,13 @@ func (c Config) Validate() error {
 		if !inst.Enabled {
 			continue
 		}
-		// Validate the effective instance: resolve its credential + group
+		// Validate the effective instance: resolve its credential + composite
 		// members first, so an account-backed line is checked as it will run.
-		effective := inst
-		up, err := c.ResolveUpstream(inst.Upstream)
+		// ResolveInstance seeds cycle detection with the instance's own ID.
+		effective, err := c.ResolveInstance(inst)
 		if err != nil {
 			return fmt.Errorf("instance %s: %w", label, err)
 		}
-		effective.Upstream = up
 		if err := effective.Validate(); err != nil {
 			return fmt.Errorf("instance %s: %w", label, err)
 		}
@@ -351,16 +371,15 @@ func (inst Instance) Validate() error {
 		return fmt.Errorf("upstream: %w", err)
 	}
 	if inst.Tun.Enabled {
-		// A TUN default route would capture a direct upstream's own outbound
-		// traffic and loop it back into the stack — reject direct egress whether
-		// it is the upstream itself or a resolved member of a group.
-		if inst.Upstream.Type == UpstreamDirect {
+		// A TUN default route would capture a direct-egress upstream's own
+		// outbound traffic (it dials the real target from the local NIC) and loop
+		// it back into the stack. Reject only when the *terminal* egress can be
+		// direct: a plain direct upstream, a group with a direct member, or a
+		// chain whose last hop is direct. A direct *first hop* of a chain only
+		// binds the outbound NIC for the next hop's server (a bypassed host), so
+		// it carries no target traffic and is allowed.
+		if egressMayBeDirect(inst.Upstream) {
 			return errors.New("virtual NIC (global mode) cannot be combined with a direct-egress upstream")
-		}
-		for _, m := range inst.Upstream.Members {
-			if m.Type == UpstreamDirect {
-				return errors.New("virtual NIC (global mode) cannot be combined with a group containing a direct-egress member")
-			}
 		}
 	}
 	if inst.Tun.Enabled {
@@ -407,10 +426,11 @@ func (c Config) applyCredential(u UpstreamConfig) (UpstreamConfig, error) {
 }
 
 // ResolveInstance returns a copy of inst with its credential reference and any
-// group member references resolved into concrete upstream configs, ready to hand
-// to the engine.
+// group / chain member references resolved into concrete upstream configs, ready
+// to hand to the engine. The instance's own ID seeds the cycle-detection path so
+// a line that (directly or indirectly) references itself is rejected.
 func (c Config) ResolveInstance(inst Instance) (Instance, error) {
-	up, err := c.ResolveUpstream(inst.Upstream)
+	up, err := c.resolveUpstream(inst.Upstream, []string{inst.ID})
 	if err != nil {
 		return inst, err
 	}
@@ -419,15 +439,22 @@ func (c Config) ResolveInstance(inst Instance) (Instance, error) {
 }
 
 // ResolveUpstream produces the effective upstream: it applies a referenced auth
-// account, and for a group fills Members from its MemberIDs (each member also
-// getting its own account applied). Plain upstreams without a credential are
-// returned unchanged.
+// account, and for a composite (group / chain) fills Members from its MemberIDs
+// (each member resolved recursively). Plain upstreams are returned unchanged.
 func (c Config) ResolveUpstream(u UpstreamConfig) (UpstreamConfig, error) {
+	return c.resolveUpstream(u, nil)
+}
+
+// resolveUpstream recursively resolves a composite upstream. path holds the
+// instance IDs currently being expanded on this branch; revisiting one signals a
+// reference cycle (chain ↔ group nesting can form loops, so a real check is
+// needed — the old "no nesting" rule no longer suffices).
+func (c Config) resolveUpstream(u UpstreamConfig, path []string) (UpstreamConfig, error) {
 	u, err := c.applyCredential(u)
 	if err != nil {
 		return u, err
 	}
-	if u.Type != UpstreamGroup {
+	if !IsComposite(u.Type) {
 		return u, nil
 	}
 	byID := map[string]Instance{}
@@ -435,17 +462,31 @@ func (c Config) ResolveUpstream(u UpstreamConfig) (UpstreamConfig, error) {
 		byID[inst.ID] = inst
 	}
 	members := make([]UpstreamConfig, 0, len(u.MemberIDs))
-	for _, mid := range u.MemberIDs {
+	for i, mid := range u.MemberIDs {
+		for _, p := range path {
+			if p == mid {
+				return u, fmt.Errorf("检测到线路引用环（%q 间接引用了自身）", mid)
+			}
+		}
 		inst, ok := byID[mid]
 		if !ok {
-			return u, fmt.Errorf("group member %q does not exist", mid)
+			return u, fmt.Errorf("%s %q 不存在", memberNoun(u.Type, i), mid)
 		}
-		if inst.Upstream.Type == UpstreamGroup {
-			return u, fmt.Errorf("group member %q is itself a group (nesting is not supported)", mid)
+		if err := memberTypeAllowed(u.Type, inst.Upstream.Type, i); err != nil {
+			return u, err
 		}
-		m, err := c.applyCredential(inst.Upstream)
+		// Descend with mid appended to a fresh copy of path (never share the
+		// backing array across sibling iterations).
+		next := append(append([]string(nil), path...), mid)
+		m, err := c.resolveUpstream(inst.Upstream, next)
 		if err != nil {
-			return u, fmt.Errorf("group member %q: %w", mid, err)
+			return u, err
+		}
+		// memberTypeAllowed only sees the member's own type; a group at hop 2+
+		// could still smuggle in a direct line, which the builder rejects at
+		// startup. Catch it here, where the member is fully resolved.
+		if u.Type == UpstreamChain && i != 0 && egressMayBeDirect(m) {
+			return u, fmt.Errorf("第 %d 跳不能包含直连线路（直连只能出现在链的第一跳）", i+1)
 		}
 		if inst.Name != "" {
 			m.ID = inst.Name
@@ -456,23 +497,91 @@ func (c Config) ResolveUpstream(u UpstreamConfig) (UpstreamConfig, error) {
 	return u, nil
 }
 
-// BypassHosts returns the upstream server hosts that must be excluded from a
-// TUN default route to avoid a routing loop: the single host for a plain
-// upstream, or every member's host for a group.
+// memberNoun labels a composite member for error messages.
+func memberNoun(parentType string, idx int) string {
+	if parentType == UpstreamChain {
+		return fmt.Sprintf("第 %d 跳线路", idx+1)
+	}
+	return "线路组成员"
+}
+
+// memberTypeAllowed enforces the nesting matrix: a group may contain anything but
+// another group; a chain may contain a group but not another chain, and a direct
+// egress only as its first hop.
+func memberTypeAllowed(parentType, childType string, idx int) error {
+	switch parentType {
+	case UpstreamGroup:
+		if childType == UpstreamGroup {
+			return errors.New("线路组成员不能是线路组")
+		}
+	case UpstreamChain:
+		if childType == UpstreamChain {
+			return fmt.Errorf("第 %d 跳不能是另一条链式代理", idx+1)
+		}
+		if childType == UpstreamDirect && idx != 0 {
+			return fmt.Errorf("第 %d 跳不能是直连线路（直连只能作为链的第一跳）", idx+1)
+		}
+	}
+	return nil
+}
+
+// BypassHosts returns the upstream server hosts that must be excluded from a TUN
+// default route to avoid a routing loop — i.e. the hosts the local machine dials
+// directly. Plain upstream: its own host. Group: every member's hosts (any could
+// be dialed locally). Chain: only the hosts reached from the local machine, which
+// is every hop that could be reached from the local machine: hop 1 always, and
+// each later hop whose predecessors could all pass through directly (a direct
+// line, or a group containing one, binds the local NIC instead of tunnelling, so
+// the next hop's server is then dialed locally too). The first hop that always
+// tunnels ends the walk; hops beyond it are reached inside the tunnel and must
+// not be bypassed.
 func (u UpstreamConfig) BypassHosts() []string {
-	if u.Type != UpstreamGroup {
+	switch u.Type {
+	case UpstreamGroup:
+		hosts := make([]string, 0, len(u.Members))
+		for _, m := range u.Members {
+			hosts = append(hosts, m.BypassHosts()...)
+		}
+		return hosts
+	case UpstreamChain:
+		var hosts []string
+		for _, m := range u.Members {
+			hosts = append(hosts, m.BypassHosts()...)
+			if !egressMayBeDirect(m) {
+				break // this hop always tunnels; later hops are dialed inside it
+			}
+		}
+		return hosts
+	default:
 		if u.Host == "" { // direct egress: no server to bypass
 			return nil
 		}
 		return []string{u.Host}
 	}
-	hosts := make([]string, 0, len(u.Members))
-	for _, m := range u.Members {
-		if m.Host != "" {
-			hosts = append(hosts, m.Host)
+}
+
+// egressMayBeDirect reports whether the upstream's terminal egress could be a
+// direct (local-NIC) exit — the case a TUN default route must reject. Only the
+// last hop of a chain is an egress; any group member can be.
+func egressMayBeDirect(u UpstreamConfig) bool {
+	switch u.Type {
+	case UpstreamDirect:
+		return true
+	case UpstreamGroup:
+		for _, m := range u.Members {
+			if egressMayBeDirect(m) {
+				return true
+			}
 		}
+		return false
+	case UpstreamChain:
+		if len(u.Members) == 0 {
+			return false
+		}
+		return egressMayBeDirect(u.Members[len(u.Members)-1])
+	default:
+		return false
 	}
-	return hosts
 }
 
 // Validate checks a single upstream configuration.
@@ -496,6 +605,26 @@ func (u UpstreamConfig) Validate() error {
 			}
 			if err := m.Validate(); err != nil {
 				return fmt.Errorf("member %d: %w", i+1, err)
+			}
+		}
+		return nil
+	}
+	if u.Type == UpstreamChain {
+		if u.Strategy != "" {
+			return errors.New("链式代理不使用线路组策略")
+		}
+		if len(u.MemberIDs) < 2 && len(u.Members) < 2 {
+			return errors.New("链式代理至少需要两跳线路")
+		}
+		for i, m := range u.Members {
+			if m.Type == UpstreamChain {
+				return fmt.Errorf("第 %d 跳不能是另一条链式代理", i+1)
+			}
+			if m.Type == UpstreamDirect && i != 0 {
+				return fmt.Errorf("第 %d 跳不能是直连线路（直连只能作为链的第一跳）", i+1)
+			}
+			if err := m.Validate(); err != nil {
+				return fmt.Errorf("第 %d 跳: %w", i+1, err)
 			}
 		}
 		return nil
@@ -525,7 +654,7 @@ func (u UpstreamConfig) Validate() error {
 			return errors.New("ssh requires a password or a private key")
 		}
 	default:
-		return fmt.Errorf("unsupported type %q (expected %q, %q or %q)", u.Type, UpstreamSOCKS5, UpstreamSSH, UpstreamGroup)
+		return fmt.Errorf("unsupported type %q (expected %q, %q, %q, %q or %q)", u.Type, UpstreamSOCKS5, UpstreamSSH, UpstreamDirect, UpstreamGroup, UpstreamChain)
 	}
 	return nil
 }

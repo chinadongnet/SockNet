@@ -26,7 +26,8 @@ import (
 type SSH struct {
 	name        string
 	addr        string
-	localAddr   net.Addr // optional egress bind address (nil = OS default)
+	localAddr   net.Addr    // optional egress bind address (nil = OS default)
+	base        core.Dialer // when set, the TCP to the SSH server is dialed through this (chain hop); localAddr is then nil
 	sshCfg      *ssh.ClientConfig
 	dialTimeout time.Duration
 	verifyHost  bool
@@ -38,6 +39,13 @@ type SSH struct {
 // NewSSH builds an SSH upstream from an UpstreamConfig. It parses the private
 // key (if any) and prepares auth methods, but does not connect yet.
 func NewSSH(cfg config.UpstreamConfig, dialTimeout time.Duration) (*SSH, error) {
+	return NewSSHVia(cfg, dialTimeout, nil)
+}
+
+// NewSSHVia builds an SSH upstream whose TCP connection to the SSH server is
+// dialed through base (nil = dial directly from the local machine). A non-nil
+// base makes this a hop inside a proxy chain, and cfg.LocalIP is ignored.
+func NewSSHVia(cfg config.UpstreamConfig, dialTimeout time.Duration, base core.Dialer) (*SSH, error) {
 	if dialTimeout <= 0 {
 		dialTimeout = 15 * time.Second
 	}
@@ -62,10 +70,15 @@ func NewSSH(cfg config.UpstreamConfig, dialTimeout time.Duration) (*SSH, error) 
 		return nil, err
 	}
 
+	localAddr := localTCPAddr(net.ParseIP(cfg.LocalIP))
+	if base != nil {
+		localAddr = nil // egress NIC is decided by the chain head
+	}
 	return &SSH{
 		name:      upstreamName(cfg),
 		addr:      cfg.Addr(),
-		localAddr: localTCPAddr(net.ParseIP(cfg.LocalIP)),
+		localAddr: localAddr,
+		base:      base,
 		sshCfg: &ssh.ClientConfig{
 			User:            cfg.Username,
 			Auth:            auth,
@@ -181,10 +194,19 @@ func (s *SSH) getClient(ctx context.Context) (*ssh.Client, error) {
 	return nil, lastErr
 }
 
-// connectOnce performs a single TCP dial + SSH handshake.
+// connectOnce performs a single TCP dial + SSH handshake. When s.base is set the
+// TCP connection to the SSH server is dialed through the previous chain hop.
 func (s *SSH) connectOnce(ctx context.Context) (*ssh.Client, error) {
-	d := net.Dialer{Timeout: s.dialTimeout, LocalAddr: s.localAddr}
-	tcp, err := d.DialContext(ctx, "tcp", s.addr)
+	var (
+		tcp net.Conn
+		err error
+	)
+	if s.base != nil {
+		tcp, err = s.base.DialContext(ctx, "tcp", s.addr)
+	} else {
+		d := net.Dialer{Timeout: s.dialTimeout, LocalAddr: s.localAddr}
+		tcp, err = d.DialContext(ctx, "tcp", s.addr)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("ssh dial %s: %w", s.addr, err)
 	}

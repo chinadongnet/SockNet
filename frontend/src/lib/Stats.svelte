@@ -7,7 +7,7 @@
 
   export let config: Config;
 
-  const upstreamLabel: Record<string, string> = { ssh: "SSH", socks5: "SOCKS5", group: "线路组", direct: "直连" };
+  const upstreamLabel: Record<string, string> = { ssh: "SSH", socks5: "SOCKS5", group: "线路组", direct: "直连", chain: "链式" };
   const nameById: Record<string, string> = {};
   $: for (const i of config.instances) nameById[i.id] = i.name || i.id;
 
@@ -55,7 +55,7 @@
   $: grandTotal = totalDown + totalUp;
 
   // Upstream-type distribution (from config).
-  $: typeDist = ["ssh", "socks5", "group", "direct"]
+  $: typeDist = ["ssh", "socks5", "group", "chain", "direct"]
     .map((t) => ({ t, n: config.instances.filter((i) => i.upstream.type === t).length }))
     .filter((d) => d.n > 0);
   $: maxType = typeDist.length ? Math.max(...typeDist.map((d) => d.n)) : 0;

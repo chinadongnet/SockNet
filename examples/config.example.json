@@ -93,6 +93,29 @@
         "mtu": 1500,
         "manualRoute": false
       }
+    },
+    {
+      "id": "line-chain",
+      "name": "示例-链式代理（多级跳板）",
+      "enabled": false,
+      "note": "把多条线路串联成多级跳板：流量依次经每一跳出去（本机 → 直连网卡 → SSH → SOCKS5 → 目标），最后一跳落地。memberIds 顺序即跳序；直连线路只能作第一跳（用于指定出口网卡）。UDP 不经链路。",
+      "upstream": {
+        "id": "line-chain",
+        "type": "chain",
+        "host": "",
+        "port": 1,
+        "memberIds": ["line-direct", "line-ssh", "line-socks5"]
+      },
+      "listen": { "host": "127.0.0.1", "port": 18084, "auth": null },
+      "tun": {
+        "enabled": false,
+        "name": "SockNet5",
+        "address": "10.6.11.1",
+        "netmask": "255.255.255.0",
+        "dns": "1.1.1.1",
+        "mtu": 1500,
+        "manualRoute": false
+      }
     }
   ],
   "credentials": [

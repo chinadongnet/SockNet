@@ -13,7 +13,7 @@ export interface ListenConfig {
 
 export interface UpstreamConfig {
   id: string;
-  type: string; // "socks5" | "ssh" | "group"
+  type: string; // "socks5" | "ssh" | "direct" | "group" | "chain"
   host: string;
   port: number;
   username?: string;
@@ -25,8 +25,10 @@ export interface UpstreamConfig {
   credentialId?: string;
   // localIP: bind outbound connections to this local NIC address ("" = auto)
   localIP?: string;
-  // group-specific: aggregate other lines for failover / racing / balancing
-  strategy?: string; // "failover" | "race" | "roundrobin"
+  // composite-specific: aggregate other lines by ID.
+  //   group — members for failover / racing / balancing (order = priority)
+  //   chain — ordered hops (memberIds order = jump order; strategy unused)
+  strategy?: string; // group only: "failover" | "race" | "roundrobin"
   memberIds?: string[];
 }
 
@@ -72,6 +74,11 @@ export interface Config {
   // (stored inverted so the check is on by default).
   disableUpdateCheck?: boolean;
   vaultNamespace?: string;
+  // speedTestURL / ipCheckURL: optional custom probe targets (tried before the
+  // built-in defaults). Useful when the proxy exits domestically and the default
+  // international targets are unreachable.
+  speedTestURL?: string;
+  ipCheckURL?: string;
 }
 
 // UpdateInfo is the result of a GitHub release check. `current` is always set;

@@ -153,6 +153,15 @@ func (s *Store) Save(cfg Config) error {
 	return s.save(cfg)
 }
 
+// stripMembers clears the derived Members tree of a composite upstream at every
+// depth, so no resolved (possibly plaintext) member credential is ever persisted.
+func stripMembers(u *UpstreamConfig) {
+	for i := range u.Members {
+		stripMembers(&u.Members[i])
+	}
+	u.Members = nil
+}
+
 // save is Save without the lock; callers must hold s.mu.
 func (s *Store) save(cfg Config) error {
 	if err := cfg.Validate(); err != nil {
@@ -163,14 +172,13 @@ func (s *Store) save(cfg Config) error {
 	cfg = cfg.clone()
 	cfg.Version = CurrentVersion
 
-	// Group members are a derived/resolved field, never a persisted one: they are
-	// rebuilt from MemberIDs at start time. Always strip them so their (possibly
-	// unsealed) credentials never reach disk — sealSecrets does not traverse
-	// nested members, so persisting them would leak plaintext keys/passwords.
+	// Composite members (group / chain) are a derived/resolved field, never a
+	// persisted one: they are rebuilt from MemberIDs at start time. Always strip
+	// them — at every nesting depth — so their (possibly unsealed) credentials
+	// never reach disk (sealSecrets does not traverse nested Members, so
+	// persisting them would leak plaintext keys/passwords).
 	for i := range cfg.Instances {
-		if u := &cfg.Instances[i].Upstream; u.Type == UpstreamGroup {
-			u.Members = nil
-		}
+		stripMembers(&cfg.Instances[i].Upstream)
 	}
 
 	// Move secrets into the OS credential vault, or restore plaintext storage
