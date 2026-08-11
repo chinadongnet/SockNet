@@ -92,6 +92,7 @@ func (a *App) Startup(ctx context.Context) {
 	if cfg, err := a.store.Load(); err == nil {
 		a.supervisor.SetConfig(cfg)
 		a.supervisor.DetailLog().SetEnabled(cfg.DetailStats)
+		a.supervisor.DetailLog().SetSummaryLimit(cfg.DetailSummaryMax)
 		autoCheck = !cfg.DisableUpdateCheck
 	}
 	t := tray.Start(a.trayIcon, version.Display(), tray.Actions{
@@ -194,6 +195,7 @@ func (a *App) SaveConfig(cfg config.Config) error {
 	}
 	a.supervisor.SetConfig(cfg)
 	a.supervisor.DetailLog().SetEnabled(cfg.DetailStats)
+	a.supervisor.DetailLog().SetSummaryLimit(cfg.DetailSummaryMax)
 	return nil
 }
 
@@ -215,6 +217,24 @@ func (a *App) SetDetailStats(on bool) error {
 	return nil
 }
 
+// SetDetailSummaryMax sets and persists the cap on distinct destinations the
+// detail summary accumulates. n <= 0 restores the default; values above the
+// hard ceiling are clamped before persisting so the stored config reflects the
+// effective value.
+func (a *App) SetDetailSummaryMax(n int) error {
+	if n < 0 {
+		n = 0
+	}
+	if n > flowlog.MaxSummaryGroups {
+		n = flowlog.MaxSummaryGroups
+	}
+	if _, err := a.store.Update(func(c *config.Config) { c.DetailSummaryMax = n }); err != nil {
+		return err
+	}
+	a.supervisor.DetailLog().SetSummaryLimit(n)
+	return nil
+}
+
 // GetDetailStats returns up to limit detail records, newest first. It returns an
 // empty slice (never nil) so the frontend always gets a JSON array.
 func (a *App) GetDetailStats(limit int) []flowlog.Record {
@@ -223,6 +243,19 @@ func (a *App) GetDetailStats(limit int) []flowlog.Record {
 		return []flowlog.Record{}
 	}
 	return recs
+}
+
+// GetDetailSummary returns one sorted, filtered page of the cumulative
+// per-destination (host:port) aggregates. Unlike the detail ring these survive
+// eviction: they keep accumulating until cleared or the app exits. Filtering,
+// sorting, and truncation happen backend-side so a large summary is never
+// serialized to the UI in full on every poll. Rows is never nil.
+func (a *App) GetDetailSummary(limit int, sortBy string, desc bool, filter string) flowlog.SummaryPage {
+	page := a.supervisor.DetailLog().QuerySummaries(filter, sortBy, desc, limit)
+	if page.Rows == nil {
+		page.Rows = []flowlog.Summary{}
+	}
+	return page
 }
 
 // ClearDetailStats discards every collected detail record.

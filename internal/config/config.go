@@ -49,6 +49,14 @@ type Config struct {
 	// kept only in a bounded in-memory ring and never written to disk.
 	DetailStats bool `json:"detailStats,omitempty"`
 
+	// DetailSummaryMax caps how many distinct destinations (host:port) the
+	// detail-statistics summary accumulates. 0 = flowlog.DefaultSummaryGroups;
+	// the recorder clamps to flowlog.MaxSummaryGroups, sized to keep the
+	// summary map well under 500 MB even with maximal-length hostnames. Once
+	// the cap is reached new destinations fold into a single "other" bucket —
+	// collected totals are never evicted.
+	DetailSummaryMax int `json:"detailSummaryMax,omitempty"`
+
 	// DisableUpdateCheck turns off the automatic "is there a newer release?"
 	// check at startup. The check is a single HTTPS GET to the GitHub releases
 	// API; it uploads nothing about this machine or its configuration beyond

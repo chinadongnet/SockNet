@@ -5,7 +5,7 @@ import { EventsOn, ClipboardSetText } from "../../wailsjs/runtime/runtime";
 import type {
   Config, InstanceStatus, TestResult, UpstreamConfig, LogEntry,
   PlatformInfo, IPResult, SpeedResult, ExportResult, ImportResult, NetInterface,
-  NetAdapter, FlowRecord, UpdateInfo,
+  NetAdapter, FlowRecord, FlowSummaryPage, UpdateInfo,
 } from "./types";
 
 export function getConfig(): Promise<Config> {
@@ -89,6 +89,17 @@ export function setDetailStats(on: boolean): Promise<void> {
 }
 export function getDetailStats(limit: number): Promise<FlowRecord[]> {
   return App.GetDetailStats(limit) as Promise<FlowRecord[]>;
+}
+// Cumulative per-destination (host:port) aggregates — independent of the
+// detail ring's eviction; memory only, cleared with the detail records.
+// Filtering, sorting (sortBy: count|up|down|total|last), and truncation happen
+// backend-side so a huge summary is never serialized in full every poll.
+export function getDetailSummary(limit: number, sortBy: string, desc: boolean, filter: string): Promise<FlowSummaryPage> {
+  return App.GetDetailSummary(limit, sortBy, desc, filter) as Promise<FlowSummaryPage>;
+}
+// Persists the cap on distinct destinations the summary tracks (0 = default).
+export function setDetailSummaryMax(n: number): Promise<void> {
+  return App.SetDetailSummaryMax(n) as Promise<void>;
 }
 export function clearDetailStats(): Promise<void> {
   return App.ClearDetailStats() as Promise<void>;

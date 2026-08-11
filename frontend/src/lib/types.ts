@@ -70,6 +70,9 @@ export interface Config {
   defaultCredentialId?: string;
   encryptCredentials?: boolean;
   detailStats?: boolean;
+  // detailSummaryMax: cap on distinct destinations the detail summary tracks.
+  // 0/absent = backend default (10000); backend clamps to a hard ceiling.
+  detailSummaryMax?: number;
   // disableUpdateCheck: skip the automatic GitHub release check at startup
   // (stored inverted so the check is on by default).
   disableUpdateCheck?: boolean;
@@ -115,6 +118,33 @@ export interface FlowRecord {
   durationMs: number;
   active: boolean;
   err?: string;
+}
+
+// FlowSummary is the cumulative aggregate for one destination host:port. It is
+// independent of the detail ring's eviction: totals keep growing until cleared
+// or the app exits (memory only). `first`/`last` are the earliest/latest
+// connection start times; the `overflow` row (empty host) collects every
+// destination first seen after the configured group cap was reached.
+export interface FlowSummary {
+  host: string;
+  port: number;
+  count: number;
+  active: number;
+  errors: number;
+  bytesUp: number;
+  bytesDown: number;
+  first: string;
+  last: string;
+  overflow?: boolean;
+}
+
+// FlowSummaryPage is one backend-sorted, filtered, truncated page of the
+// summary: `total` counts all tracked destinations, `matched` those passing
+// the filter, `rows` at most the requested limit of them.
+export interface FlowSummaryPage {
+  total: number;
+  matched: number;
+  rows: FlowSummary[];
 }
 
 export interface StatsSnapshot {
