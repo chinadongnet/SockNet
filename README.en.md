@@ -99,9 +99,13 @@ can be **speed-tested**.
   per-line traffic share, upstream-type distribution, and a per-line breakdown.
 - **Detail statistics (opt-in, off by default)** — records one row per
   connection: time, line, protocol, client, target host/port/IP, URL, bytes
-  up/down, duration and errors. Records live in memory only (1000-entry ring,
-  oldest evicted), are never written to disk, and are discarded on exit. They are
-  sensitive browsing metadata — see [Security notes](#security-notes).
+  up/down, duration and errors. A **summary view** accumulates per-destination
+  (host:port) connection counts and traffic for the life of the process —
+  independent of the detail ring's eviction, with a configurable cap on
+  distinct destinations — sortable by connection count, bytes up/down, total
+  traffic or time. Everything lives in memory only (details in a 1000-entry
+  ring, oldest evicted), is never written to disk, and is discarded on exit.
+  It is sensitive browsing metadata — see [Security notes](#security-notes).
 - Live state / traffic / connection count / uptime / logs.
 - **Config export / import** — export all lines to a JSON backup in one click, or
   import from a file (imported lines load into the editor for review/completion
@@ -256,6 +260,7 @@ Common fields:
 | `listen.host` | `127.0.0.1` (local only) / `0.0.0.0` (LAN) / a specific interface IP |
 | `listen.auth` | Local proxy auth; `null` = off. Shared by HTTP and SOCKS5 |
 | `detailStats` | Detail-statistics switch, default `false` (root-level, global) |
+| `detailSummaryMax` | Cap on distinct destinations (host:port) the summary accumulates; `0`/absent = 10000, ceiling 500000 (root-level) |
 | `disableUpdateCheck` | Skip the startup GitHub release check, default `false` (root-level) |
 
 **Export / import**: the "导出" (Export) button in the top bar writes the current
@@ -299,8 +304,11 @@ the config (including disabled ones), so lines that aren't running will report
   setting can switch it to LAN (`0.0.0.0`) or a specific interface IP — enable
   local proxy auth when exposing it.
 - **Detail statistics are off by default.** Enabling them records the hostnames
-  and URLs you visit — sensitive browsing metadata. Records stay in memory only
-  (1000-entry ring), are never written to disk, are discarded on exit, and can be
+  and URLs you visit — sensitive browsing metadata. Details stay in a 1000-entry
+  in-memory ring; the summary additionally accumulates per-destination
+  (host:port) counts and traffic — no URLs or client addresses — capped at
+  10000 distinct destinations by default (ceiling 500000, far below 500 MB).
+  Nothing is written to disk, everything is discarded on exit, and both can be
   cleared from the Stats page at any time.
 - Note the **log pane is independent of that switch**: while proxying, target
   hosts are always written to the in-memory log ring (1000 entries) for

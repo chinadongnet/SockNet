@@ -1,9 +1,9 @@
 <script lang="ts">
   import { onDestroy } from "svelte";
-  import type { Config, InstanceStatus, FlowRecord } from "./types";
+  import type { Config, InstanceStatus, FlowRecord, FlowSummary } from "./types";
   import { statuses } from "./stores";
   import { bytes, rate, uptime } from "./format";
-  import { setDetailStats, getDetailStats, clearDetailStats } from "./api";
+  import { setDetailStats, getDetailStats, getDetailSummary, setDetailSummaryMax, clearDetailStats } from "./api";
 
   export let config: Config;
 
@@ -78,18 +78,45 @@
   }
   let detailErr = "";
   let records: FlowRecord[] = [];
+  let summaries: FlowSummary[] = [];
   let detailTimer: ReturnType<typeof setInterval> | undefined;
   let filter = "";
 
   const DETAIL_LIMIT = 300; // 界面最多渲染的条数
 
-  async function refreshDetail() {
+  // 「明细」逐条展示（1000 条环缓冲）；「汇总」是后端独立维护的累计 map，
+  // 按目标 host:port 聚合，不随环淘汰丢失，直到清空/退出。轮询只取当前视图的数据。
+  let view: "detail" | "summary" = "detail";
+
+  // 汇总的目标种类数上限（0 = 后端默认 10000，硬上限 500000）。达到上限后
+  // 新目标并入「（其他）」一行，已累计的数据不会被挤掉。
+  const SUMMARY_MAX_CEIL = 500000;
+  async function onLimitChange(ev: Event) {
+    const el = ev.currentTarget as HTMLInputElement;
+    const n = Math.max(0, Math.min(SUMMARY_MAX_CEIL, Math.floor(Number(el.value) || 0)));
     try {
-      records = await getDetailStats(DETAIL_LIMIT);
+      await setDetailSummaryMax(n);
+      config.detailSummaryMax = n || undefined;
+      el.value = n ? String(n) : "";
       detailErr = "";
     } catch (e) {
       detailErr = String(e);
     }
+  }
+
+  async function refreshDetail() {
+    try {
+      if (view === "summary") summaries = await getDetailSummary();
+      else records = await getDetailStats(DETAIL_LIMIT);
+      detailErr = "";
+    } catch (e) {
+      detailErr = String(e);
+    }
+  }
+  function switchView(v: "detail" | "summary") {
+    if (view === v) return;
+    view = v;
+    refreshDetail();
   }
   function startPolling() {
     stopPolling();
@@ -112,8 +139,12 @@
     }
   }
   async function onClearDetail() {
-    try { await clearDetailStats(); await refreshDetail(); }
-    catch (e) { detailErr = String(e); }
+    try {
+      await clearDetailStats();
+      records = [];
+      summaries = [];
+      await refreshDetail();
+    } catch (e) { detailErr = String(e); }
   }
   if (detailOn) startPolling();
   onDestroy(stopPolling);
@@ -125,6 +156,35 @@
           || r.line.toLowerCase().includes(q) || r.ip.includes(q) || r.client.toLowerCase().includes(q);
       })
     : records;
+
+  // 汇总视图的排序：点表头切换列，再点同一列反转方向。默认总流量降序。
+  type SumKey = "count" | "up" | "down" | "total" | "last";
+  let sortKey: SumKey = "total";
+  let sortDesc = true;
+  function setSort(k: SumKey) {
+    if (sortKey === k) sortDesc = !sortDesc;
+    else { sortKey = k; sortDesc = true; }
+  }
+  function sumVal(s: FlowSummary, k: SumKey): number {
+    switch (k) {
+      case "count": return s.count;
+      case "up": return s.bytesUp;
+      case "down": return s.bytesDown;
+      case "total": return s.bytesUp + s.bytesDown;
+      default: {
+        const t = new Date(s.last).getTime();
+        return Number.isNaN(t) ? 0 : t;
+      }
+    }
+  }
+  $: shownSums = (filter.trim()
+    ? summaries.filter((s) => {
+        const q = filter.trim().toLowerCase();
+        return s.host.toLowerCase().includes(q) || String(s.port).includes(q);
+      })
+    : summaries)
+    .slice()
+    .sort((a, b) => (sortDesc ? sumVal(b, sortKey) - sumVal(a, sortKey) : sumVal(a, sortKey) - sumVal(b, sortKey)));
 
   function dur(ms: number): string {
     if (ms < 1000) return `${ms} ms`;
@@ -217,7 +277,8 @@
 
     <p class="note">
       开启后按连接记录<strong>客户端、目标地址、端口、IP、URL、上下行字节</strong>等明细。记录含访问的域名/URL，属敏感信息；
-      仅保存在内存（上限 1000 条，满则汰旧），<strong>不写入磁盘</strong>，退出即清空。<br />
+      仅保存在内存（上限 1000 条，满则汰旧），<strong>不写入磁盘</strong>，退出即清空。
+      「汇总」视图按目标（域名:端口）<strong>长期累计</strong>——独立于明细环，不随 1000 条上限汰旧丢失；目标种类数可设上限（默认 10000，最高 50 万，内存占用远低于 500MB），超出后新目标并入「（其他）」一行。同样仅存内存，退出即清空。<br />
       注意：即使本开关关闭，<strong>日志面板仍会记录目标主机</strong>（用于排障）；完整 URL 的路径与查询参数只在开启本开关时才写入日志。
       需要清除请用日志面板的「清空」。
     </p>
@@ -226,12 +287,63 @@
 
     {#if detailOn}
       <div class="dtools">
-        <input class="finput" placeholder="过滤：域名 / URL / IP / 线路" bind:value={filter} />
-        <span class="hint">{shown.length} / {records.length} 条</span>
+        <div class="seg">
+          <button class:on={view === "detail"} on:click={() => switchView("detail")}>明细</button>
+          <button class:on={view === "summary"} on:click={() => switchView("summary")}>汇总</button>
+        </div>
+        <input class="finput" placeholder={view === "summary" ? "过滤：域名 / 端口" : "过滤：域名 / URL / IP / 线路"} bind:value={filter} />
+        {#if view === "summary"}
+          <span class="hint">{shownSums.length} / {summaries.length} 个目标</span>
+          <label class="lim" title="累计的目标（域名:端口）种类数上限，超出后新目标并入「（其他）」。留空 = 默认 10000。">
+            上限
+            <input class="finput lim-in" type="number" min="0" max={SUMMARY_MAX_CEIL} placeholder="10000"
+              value={config.detailSummaryMax || ""} on:change={onLimitChange} />
+          </label>
+        {:else}
+          <span class="hint">{shown.length} / {records.length} 条</span>
+        {/if}
         <button class="btn" on:click={onClearDetail}>清空</button>
       </div>
 
-      {#if records.length === 0}
+      {#if view === "summary"}
+        {#if summaries.length === 0}
+          <div class="empty-row">还没有记录。产生代理流量后这里会按目标（域名:端口）实时汇总。</div>
+        {:else if shownSums.length === 0}
+          <div class="empty-row">没有匹配「{filter}」的目标。</div>
+        {:else}
+          <div class="dwrap">
+            <div class="stbl">
+              <div class="str sth">
+                <span>目标</span>
+                <span>端口</span>
+                <button class="sort" class:on={sortKey === "count"} on:click={() => setSort("count")}>次数 {sortKey === "count" ? (sortDesc ? "▾" : "▴") : ""}</button>
+                <button class="sort" class:on={sortKey === "up"} on:click={() => setSort("up")}>↑ 上行 {sortKey === "up" ? (sortDesc ? "▾" : "▴") : ""}</button>
+                <button class="sort" class:on={sortKey === "down"} on:click={() => setSort("down")}>↓ 下行 {sortKey === "down" ? (sortDesc ? "▾" : "▴") : ""}</button>
+                <button class="sort" class:on={sortKey === "total"} on:click={() => setSort("total")}>总流量 {sortKey === "total" ? (sortDesc ? "▾" : "▴") : ""}</button>
+                <button class="sort" class:on={sortKey === "last"} on:click={() => setSort("last")}>最近 {sortKey === "last" ? (sortDesc ? "▾" : "▴") : ""}</button>
+              </div>
+              {#each shownSums as s (s.overflow ? "overflow" : s.host + ":" + s.port)}
+                <div class="str" class:active={s.active > 0}>
+                  {#if s.overflow}
+                    <span class="trunc dim2" title="目标种类数达到上限后，新目标并入此行">（其他 · 超出上限）</span>
+                    <span class="mono dim2">—</span>
+                  {:else}
+                    <span class="mono trunc" title={s.host}>{s.host}</span>
+                    <span class="mono">{s.port}</span>
+                  {/if}
+                  <span class="mono" title={`共 ${s.count} 次连接${s.active ? `，${s.active} 个进行中` : ""}${s.errors ? `，${s.errors} 次出错` : ""}`}>
+                    {s.count}{#if s.active}<span class="slive"> ·{s.active}</span>{/if}{#if s.errors}<span class="serr"> ✕{s.errors}</span>{/if}
+                  </span>
+                  <span class="mono">{bytes(s.bytesUp)}</span>
+                  <span class="mono">{bytes(s.bytesDown)}</span>
+                  <span class="mono">{bytes(s.bytesUp + s.bytesDown)}</span>
+                  <span class="mono dim2" title={`最早 ${hhmmss(s.first)} · 最近 ${hhmmss(s.last)}`}>{hhmmss(s.last)}</span>
+                </div>
+              {/each}
+            </div>
+          </div>
+        {/if}
+      {:else if records.length === 0}
         <div class="empty-row">还没有记录。产生代理流量后这里会实时出现连接明细。</div>
       {:else if shown.length === 0}
         <div class="empty-row">没有匹配「{filter}」的记录。</div>
@@ -308,6 +420,12 @@
   .err { font-size: 12px; color: var(--red, #d33); margin-bottom: 8px; }
 
   .dtools { display: flex; align-items: center; gap: 10px; margin-bottom: 10px; }
+  .seg { display: inline-flex; border: 1px solid var(--border); border-radius: 7px; overflow: hidden; flex: none; }
+  .seg button { font-size: 11.5px; padding: 5px 12px; border: none; background: var(--card); color: var(--muted); cursor: pointer; }
+  .seg button + button { border-left: 1px solid var(--border); }
+  .seg button.on { background: var(--input); color: var(--text); font-weight: 600; }
+  .lim { display: inline-flex; align-items: center; gap: 5px; font-size: 11px; color: var(--faint); white-space: nowrap; }
+  .lim-in { flex: none; width: 76px; padding: 4px 7px; }
   .finput { flex: 1; min-width: 0; font-size: 12px; padding: 5px 9px; border: 1px solid var(--border); border-radius: 7px; background: var(--input); color: var(--text); }
   .finput:focus { outline: none; border-color: var(--accent); }
   .btn { font-size: 11.5px; padding: 5px 11px; border: 1px solid var(--border); border-radius: 7px; background: var(--card); color: var(--text); cursor: pointer; }
@@ -322,4 +440,15 @@
   .proto { font-size: 10.5px; font-weight: 600; color: var(--muted); }
   .trunc { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .drow-err { font-size: 11px; color: var(--red, #d33); padding: 0 0 6px 82px; }
+
+  /* 汇总表 */
+  .stbl { display: flex; flex-direction: column; font-size: 11.5px; min-width: 640px; }
+  .str { display: grid; grid-template-columns: minmax(150px, 1.8fr) 52px 100px 88px 88px 92px 74px; gap: 8px; align-items: center; padding: 6px 0; border-top: 1px solid var(--border); }
+  .str.sth { color: var(--faint); font-size: 10.5px; text-transform: uppercase; letter-spacing: 0.03em; border-top: none; }
+  .str.active { background: color-mix(in srgb, var(--accent) 7%, transparent); }
+  .sort { font: inherit; letter-spacing: inherit; color: inherit; background: none; border: none; padding: 0; cursor: pointer; text-align: left; }
+  .sort:hover { color: var(--text); }
+  .sort.on { color: var(--text); font-weight: 700; }
+  .slive { color: var(--accent); }
+  .serr { color: var(--red, #d33); }
 </style>

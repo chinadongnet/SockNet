@@ -140,6 +140,185 @@ func TestClearAndDisable(t *testing.T) {
 	}
 }
 
+func TestSummariesGroupsByHostPort(t *testing.T) {
+	r := New()
+	r.SetEnabled(true)
+
+	// Two finished + one still-active connection to a.example:443, one failed
+	// connection to a.example:80 (same host, different port → separate group),
+	// one clean connection to b.example:80.
+	e1 := r.Begin("l", "CONNECT", "c1", "a.example", 443)
+	e1.Up().Add(10)
+	e1.Down().Add(100)
+	e1.End()
+	e2 := r.Begin("l", "CONNECT", "c2", "a.example", 443)
+	e2.Up().Add(5)
+	e2.Down().Add(50)
+	e2.End()
+	e3 := r.Begin("l", "CONNECT", "c3", "a.example", 443)
+	e3.Up().Add(1)
+	e3.Down().Add(2) // still open
+	e4 := r.Begin("l", "HTTP", "c4", "a.example", 80)
+	e4.Fail(errors.New("boom"))
+	e4.End()
+	r.Begin("l", "HTTP", "c5", "b.example", 80).End()
+
+	sums := r.Summaries()
+	if len(sums) != 3 {
+		t.Fatalf("groups = %d, want 3: %+v", len(sums), sums)
+	}
+	byKey := map[string]Summary{}
+	for _, s := range sums {
+		byKey[s.Host+":"+itoa(s.Port)] = s
+	}
+
+	a443 := byKey["a.example:443"]
+	if a443.Count != 3 || a443.Active != 1 || a443.Errors != 0 {
+		t.Errorf("a:443 count/active/errors = %d/%d/%d, want 3/1/0", a443.Count, a443.Active, a443.Errors)
+	}
+	if a443.BytesUp != 16 || a443.BytesDown != 152 {
+		t.Errorf("a:443 bytes = %d/%d, want 16/152", a443.BytesUp, a443.BytesDown)
+	}
+	if a443.First.After(a443.Last) {
+		t.Errorf("a:443 First %v after Last %v", a443.First, a443.Last)
+	}
+
+	a80 := byKey["a.example:80"]
+	if a80.Count != 1 || a80.Errors != 1 {
+		t.Errorf("a:80 count/errors = %d/%d, want 1/1", a80.Count, a80.Errors)
+	}
+	if b80 := byKey["b.example:80"]; b80.Count != 1 || b80.Errors != 0 {
+		t.Errorf("b:80 count/errors = %d/%d, want 1/0", b80.Count, b80.Errors)
+	}
+}
+
+// The cumulative summary must keep counting connections the ring has already
+// evicted — that is its point.
+func TestSummariesSurviveRingEviction(t *testing.T) {
+	r := New()
+	r.SetEnabled(true)
+	total := MaxRecords + 250
+	for i := 0; i < total; i++ {
+		e := r.Begin("l", "HTTP", "c", "hot.example", 80)
+		e.AddUp(1)
+		e.AddDown(2)
+		e.End()
+	}
+	if got := r.Records(0); len(got) != MaxRecords {
+		t.Fatalf("ring = %d, want %d", len(got), MaxRecords)
+	}
+	sums := r.Summaries()
+	if len(sums) != 1 {
+		t.Fatalf("groups = %d, want 1", len(sums))
+	}
+	s := sums[0]
+	if s.Count != total || s.BytesUp != int64(total) || s.BytesDown != int64(2*total) {
+		t.Errorf("count/up/down = %d/%d/%d, want %d/%d/%d",
+			s.Count, s.BytesUp, s.BytesDown, total, total, 2*total)
+	}
+}
+
+func TestSummaryOverflowBucket(t *testing.T) {
+	r := New()
+	r.SetEnabled(true)
+	r.SetSummaryLimit(2)
+	r.Begin("l", "HTTP", "c", "a.example", 80).End()
+	r.Begin("l", "HTTP", "c", "b.example", 80).End()
+	// Cap reached: c and d share the overflow bucket; a repeat of a.example
+	// still lands in its own group.
+	e := r.Begin("l", "HTTP", "c", "c.example", 80)
+	e.AddDown(7)
+	e.End()
+	r.Begin("l", "HTTP", "c", "d.example", 80).End()
+	r.Begin("l", "HTTP", "c", "a.example", 80).End()
+
+	sums := r.Summaries()
+	if len(sums) != 3 {
+		t.Fatalf("summaries = %d, want 2 groups + overflow: %+v", len(sums), sums)
+	}
+	var over *Summary
+	counts := map[string]int{}
+	for i := range sums {
+		if sums[i].Overflow {
+			over = &sums[i]
+			continue
+		}
+		counts[sums[i].Host] = sums[i].Count
+	}
+	if over == nil {
+		t.Fatal("no overflow bucket")
+	}
+	if over.Count != 2 || over.BytesDown != 7 {
+		t.Errorf("overflow count/down = %d/%d, want 2/7", over.Count, over.BytesDown)
+	}
+	if counts["a.example"] != 2 || counts["b.example"] != 1 {
+		t.Errorf("per-host counts = %v", counts)
+	}
+}
+
+func TestSummaryLimitClamp(t *testing.T) {
+	r := New()
+	r.SetSummaryLimit(0)
+	if r.sumLimit != DefaultSummaryGroups {
+		t.Errorf("limit(0) = %d, want default %d", r.sumLimit, DefaultSummaryGroups)
+	}
+	r.SetSummaryLimit(MaxSummaryGroups + 1)
+	if r.sumLimit != MaxSummaryGroups {
+		t.Errorf("limit = %d, want ceiling %d", r.sumLimit, MaxSummaryGroups)
+	}
+	r.SetSummaryLimit(123)
+	if r.sumLimit != 123 {
+		t.Errorf("limit = %d, want 123", r.sumLimit)
+	}
+}
+
+func TestClearForgetsSummariesAndInFlight(t *testing.T) {
+	r := New()
+	r.SetEnabled(true)
+	r.Begin("l", "HTTP", "c", "done.example", 80).End()
+	inflight := r.Begin("l", "HTTP", "c", "open.example", 80)
+	inflight.AddDown(100)
+
+	r.Clear()
+	if got := r.Summaries(); len(got) != 0 {
+		t.Fatalf("after Clear summaries = %+v, want none", got)
+	}
+	// Finishing the pre-Clear connection must not resurrect anything.
+	inflight.End()
+	if got := r.Summaries(); len(got) != 0 {
+		t.Fatalf("ended in-flight resurfaced: %+v", got)
+	}
+	// And the summary keeps working for fresh traffic.
+	r.Begin("l", "HTTP", "c", "new.example", 80).End()
+	got := r.Summaries()
+	if len(got) != 1 || got[0].Host != "new.example" || got[0].Count != 1 {
+		t.Fatalf("post-Clear summary broken: %+v", got)
+	}
+}
+
+func TestEndFoldsOnce(t *testing.T) {
+	r := New()
+	r.SetEnabled(true)
+	e := r.Begin("l", "HTTP", "c", "x.example", 80)
+	e.AddUp(5)
+	e.End()
+	e.End()
+	sums := r.Summaries()
+	if len(sums) != 1 || sums[0].BytesUp != 5 || sums[0].Active != 0 {
+		t.Fatalf("double End double-counted: %+v", sums)
+	}
+}
+
+func TestSummariesNilAndEmpty(t *testing.T) {
+	var nilR *Recorder
+	if got := nilR.Summaries(); got != nil {
+		t.Fatalf("nil recorder summaries = %+v, want nil", got)
+	}
+	if got := New().Summaries(); len(got) != 0 {
+		t.Fatalf("empty recorder summaries = %d, want 0", len(got))
+	}
+}
+
 func hostFor(i int) string { return "h" + itoa(i) + ".example" }
 
 func itoa(i int) string {
