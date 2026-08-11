@@ -138,6 +138,15 @@ export interface FlowSummary {
   overflow?: boolean;
 }
 
+// FlowSummaryPage is one backend-sorted, filtered, truncated page of the
+// summary: `total` counts all tracked destinations, `matched` those passing
+// the filter, `rows` at most the requested limit of them.
+export interface FlowSummaryPage {
+  total: number;
+  matched: number;
+  rows: FlowSummary[];
+}
+
 export interface StatsSnapshot {
   state: string;
   activeConns: number;

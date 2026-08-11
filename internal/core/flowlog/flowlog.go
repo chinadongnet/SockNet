@@ -20,7 +20,9 @@
 package flowlog
 
 import (
+	"sort"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -56,12 +58,12 @@ type Record struct {
 	URL    string `json:"url,omitempty"`    // plain-HTTP only (absolute request URI)
 	Status int    `json:"status,omitempty"` // plain-HTTP response code
 
-	BytesUp   int64     `json:"bytesUp"`   // client -> upstream
-	BytesDown int64     `json:"bytesDown"` // upstream -> client
-	Start     time.Time `json:"start"`
-	DurationMs int64    `json:"durationMs"`
-	Active    bool      `json:"active"` // still open
-	Err       string    `json:"err,omitempty"`
+	BytesUp    int64     `json:"bytesUp"`   // client -> upstream
+	BytesDown  int64     `json:"bytesDown"` // upstream -> client
+	Start      time.Time `json:"start"`
+	DurationMs int64     `json:"durationMs"`
+	Active     bool      `json:"active"` // still open
+	Err        string    `json:"err,omitempty"`
 }
 
 // record is the live, mutable form held in the ring. Byte counters are atomic so
@@ -180,12 +182,18 @@ func (r *Recorder) Begin(line, proto, client, host string, port int) *Entry {
 // destination. Once the group cap is reached, unseen destinations share the
 // overflow bucket. Callers must hold r.mu.
 func (r *Recorder) groupFor(host string, port int, start time.Time) *Summary {
+	// DNS names are case-insensitive: fold the key so Example.com and
+	// example.com share one group (and one slot of the cap).
+	host = strings.ToLower(host)
 	key := host + ":" + strconv.Itoa(port)
 	if g, ok := r.groups[key]; ok {
 		return g
 	}
 	if len(r.groups) < r.sumLimit {
-		g := &Summary{Host: host, Port: port, First: start}
+		// Clone: for plain-HTTP proxying the host is a substring of the full
+		// request URI; storing it as-is in a process-lifetime summary would
+		// pin the whole URI's backing array (paths, queries) in memory.
+		g := &Summary{Host: strings.Clone(host), Port: port, First: start}
 		r.groups[key] = g
 		return g
 	}
@@ -276,6 +284,73 @@ func (r *Recorder) Summaries() []Summary {
 		out[i].BytesDown += e.down.Load()
 	}
 	return out
+}
+
+// SummaryPage is one sorted, filtered slice of the cumulative summary plus the
+// counts the UI needs to caption it.
+type SummaryPage struct {
+	Total   int       `json:"total"`   // groups tracked (incl. the overflow bucket)
+	Matched int       `json:"matched"` // groups matching the filter
+	Rows    []Summary `json:"rows"`    // sorted, at most the requested limit
+}
+
+// QuerySummaries returns the cumulative summary filtered by a case-insensitive
+// substring match on host (or on the port's digits), sorted by sortBy
+// ("count" | "up" | "down" | "last"; anything else = total traffic) with
+// host:port as a deterministic tiebreaker, and truncated to limit rows
+// (limit <= 0 = all). Sorting and truncation happen here so a huge summary is
+// never serialized to the UI on every poll.
+func (r *Recorder) QuerySummaries(filter, sortBy string, desc bool, limit int) SummaryPage {
+	all := r.Summaries()
+	page := SummaryPage{Total: len(all)}
+
+	rows := all
+	if f := strings.ToLower(strings.TrimSpace(filter)); f != "" {
+		rows = make([]Summary, 0, len(all))
+		for _, s := range all {
+			// Hosts are stored lowercased (see groupFor).
+			if strings.Contains(s.Host, f) || strings.Contains(strconv.Itoa(s.Port), f) {
+				rows = append(rows, s)
+			}
+		}
+	}
+	page.Matched = len(rows)
+
+	key := func(s *Summary) int64 {
+		switch sortBy {
+		case "count":
+			return int64(s.Count)
+		case "up":
+			return s.BytesUp
+		case "down":
+			return s.BytesDown
+		case "last":
+			return s.Last.UnixNano()
+		default:
+			return s.BytesUp + s.BytesDown
+		}
+	}
+	sort.Slice(rows, func(i, j int) bool {
+		a, b := &rows[i], &rows[j]
+		if ka, kb := key(a), key(b); ka != kb {
+			if desc {
+				return ka > kb
+			}
+			return ka < kb
+		}
+		// Ties would otherwise keep Go's map iteration order and make equal
+		// rows jump around between polls.
+		if a.Host != b.Host {
+			return a.Host < b.Host
+		}
+		return a.Port < b.Port
+	})
+
+	if limit > 0 && len(rows) > limit {
+		rows = rows[:limit]
+	}
+	page.Rows = rows
+	return page
 }
 
 // Entry is a handle to one in-progress record. All methods are nil-safe.

@@ -245,16 +245,17 @@ func (a *App) GetDetailStats(limit int) []flowlog.Record {
 	return recs
 }
 
-// GetDetailSummary returns the cumulative per-destination (host:port)
-// aggregates. Unlike the detail ring these survive eviction: they keep
-// accumulating until cleared or the app exits. It returns an empty slice
-// (never nil) so the frontend always gets a JSON array.
-func (a *App) GetDetailSummary() []flowlog.Summary {
-	sums := a.supervisor.DetailLog().Summaries()
-	if sums == nil {
-		return []flowlog.Summary{}
+// GetDetailSummary returns one sorted, filtered page of the cumulative
+// per-destination (host:port) aggregates. Unlike the detail ring these survive
+// eviction: they keep accumulating until cleared or the app exits. Filtering,
+// sorting, and truncation happen backend-side so a large summary is never
+// serialized to the UI in full on every poll. Rows is never nil.
+func (a *App) GetDetailSummary(limit int, sortBy string, desc bool, filter string) flowlog.SummaryPage {
+	page := a.supervisor.DetailLog().QuerySummaries(filter, sortBy, desc, limit)
+	if page.Rows == nil {
+		page.Rows = []flowlog.Summary{}
 	}
-	return sums
+	return page
 }
 
 // ClearDetailStats discards every collected detail record.
